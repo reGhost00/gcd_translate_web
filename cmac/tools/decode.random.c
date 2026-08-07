@@ -514,7 +514,7 @@ static bool dec_finish_steal(mac_decoder_t* dec, pcm16_t* out)
 {
     mac_error_t* err = NULL;
     uint32_t pcm_bytes = 0;
-    if (!mac_decoder_finish(dec, NULL, &pcm_bytes, NULL, &err))
+    if (!mac_decoder_submit_finish(dec, NULL, &pcm_bytes, NULL, &err))
     {
         if (err)
         {
@@ -531,7 +531,7 @@ static bool dec_finish_steal(mac_decoder_t* dec, pcm16_t* out)
     uint64_t total_frames = 0;
     mac_decoder_get_frames(dec, &total_frames, NULL);
     uint8_t* pcm = NULL;
-    if (!mac_decoder_finish(dec, NULL, &pcm_bytes, &pcm, &err))
+    if (!mac_decoder_submit_finish(dec, NULL, &pcm_bytes, &pcm, &err))
     {
         if (err)
         {
@@ -601,7 +601,7 @@ static bool dec_push_submit_driver(mac_decoder_t* dec, const uint8_t* ape, uint3
         }
         uint32_t pcm_bytes = remain;
         mac_error_t* err = NULL;
-        if (!mac_decoder_finish(dec, remain ? file_buff : NULL, &pcm_bytes, NULL, &err))
+        if (!mac_decoder_submit_finish(dec, remain ? file_buff : NULL, &pcm_bytes, NULL, &err))
         {
             if (err)
             {
@@ -632,7 +632,7 @@ static bool dec_push_finish_driver(mac_decoder_t* dec, const uint8_t* ape, uint3
 
     uint32_t pcm_bytes = ape_size;
     mac_error_t* err = NULL;
-    if (!mac_decoder_finish(dec, file_buff, &pcm_bytes, NULL, &err))
+    if (!mac_decoder_submit_finish(dec, file_buff, &pcm_bytes, NULL, &err))
     {
         if (err)
         {
@@ -737,6 +737,16 @@ static uint8_t* process_decode_all(mac_decoder_t* dec, const uint8_t* ape, uint3
         curr = base;
         left -= consumed;
         produced_total += room;
+    }
+    mac_error_t* finish_err = NULL;
+    if (!mac_decoder_process_finish(dec, &curr, left, NULL, NULL, &finish_err))
+    {
+        if (finish_err)
+        {
+            mac_error_print_and_free(finish_err);
+        }
+        p_free(pcm);
+        return NULL;
     }
     *produced_out = produced_total;
     return pcm;

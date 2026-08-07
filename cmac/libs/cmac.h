@@ -25,7 +25,7 @@
  *
  * Decoder push-mode `finish` decodes the final short window in place:
  * the buffer must have its consumed prefix zeroed and the new tail
- * moved to the buffer base (see `mac_decoder_finish` and the
+ * moved to the buffer base (see `mac_decoder_submit_finish` and the
  * convert.* tools). The library does not copy or cache push-side
  * input bytes.
  *
@@ -111,7 +111,7 @@ bool MAC_API mac_misc_set_allocator(const mac_allocator_t* allocator);
 
 /**
  * Free a buffer returned by any cmac API (e.g. encoded stream from
- * `mac_encoder_finish`, decoded PCM from `mac_decoder_finish`, WAV
+ * `mac_encoder_finish`, decoded PCM from `mac_decoder_submit_finish`, WAV
  * blobs from the wave wrap helpers).
  *
  * Use this instead of plain `free()` so memory stays compatible with
@@ -543,7 +543,7 @@ mac_decoder_t* MAC_API mac_decoder_ref(mac_decoder_t* dec);
  * encoding) is discovered from the APE container by the library and
  * queried later via `mac_decoder_get_format` / `mac_decoder_get_frames`
  * (DONE-state gated — i.e. callable between the two
- * `mac_decoder_finish` calls; `get_format` is additionally available
+ * `mac_decoder_submit_finish` calls; `get_format` is additionally available
  * in process state after the `APEF` header is parsed).
  */
 mac_decoder_t* MAC_API mac_decoder_new_full(const mac_data_source_t* src, void* usd, mac_error_t** err);
@@ -559,7 +559,7 @@ mac_decoder_t* MAC_API mac_decoder_new();
  * bits_per_sample, block_align).
  *
  * In batch mode this is only callable while the decoder is in the
- * **DONE** state — i.e. between the two `mac_decoder_finish` calls.
+ * **DONE** state — i.e. between the two `mac_decoder_submit_finish` calls.
  * In process mode it becomes available immediately after the `APEF`
  * stream header has been parsed.
  */
@@ -660,6 +660,14 @@ bool MAC_API mac_decoder_submit_frames(mac_decoder_t* dec, uint8_t** blob, const
 bool MAC_API mac_decoder_process_frames(mac_decoder_t* dec, uint8_t** ape, uint32_t in_size, uint8_t* pcm, uint32_t* out_size, mac_error_t** err);
 
 /**
+ * Finish an unbuffered process-mode decode. Any final input is decoded
+ * directly into the caller-owned PCM buffer using the same parameter
+ * contract as `mac_decoder_process_frames`. The call succeeds only after
+ * every container frame has been decoded, then moves the decoder to DONE.
+ */
+bool MAC_API mac_decoder_process_finish(mac_decoder_t* dec, uint8_t** ape, uint32_t in_size, uint8_t* pcm, uint32_t* out_size, mac_error_t** err);
+
+/**
  * Finalize decoding and either peek at the produced PCM size
  * (`output == NULL`) or take ownership of the PCM buffer (`output`
  * non-NULL; library returns a buffer the caller must release with
@@ -677,12 +685,12 @@ bool MAC_API mac_decoder_process_frames(mac_decoder_t* dec, uint8_t** ape, uint3
  * drives `src->read()` to EOF.
  *
  * Two call patterns are conventional:
- *   1. `mac_decoder_finish(dec, blob, &n, NULL, &err)` to query total
+ *   1. `mac_decoder_submit_finish(dec, blob, &n, NULL, &err)` to query total
  *      PCM byte count (returned via `n`).
- *   2. `mac_decoder_finish(dec, NULL, &n, &pcm, &err)` to steal the
+ *   2. `mac_decoder_submit_finish(dec, NULL, &n, &pcm, &err)` to steal the
  *      PCM; `pcm` is now owned by the caller.
  */
-bool MAC_API mac_decoder_finish(mac_decoder_t* dec, const uint8_t* blob, uint32_t* bytes, uint8_t** output, mac_error_t** err);
+bool MAC_API mac_decoder_submit_finish(mac_decoder_t* dec, const uint8_t* blob, uint32_t* bytes, uint8_t** output, mac_error_t** err);
 
 /**
  * Discard every cached state (PCM output, APE window, internal

@@ -352,7 +352,7 @@ static bool misc_decoder_try_parse_header(const uint8_t* data, uint64_t bytes, w
 #pragma region decoder_submit
 #pragma region decoder_submit_push
 
-static bool mac_decoder_submit_finish(mac_decoder_t* dec, uint8_t** unused, const uint8_t** pcm, uint32_t* bytes, mac_error_t** err) {
+static bool mac_decoder_submit_done(mac_decoder_t* dec, uint8_t** unused, const uint8_t** pcm, uint32_t* bytes, mac_error_t** err) {
     (void)unused;
     if (bytes) *bytes = dec->sink->len;
     if (pcm) *pcm = dec->sink->data;
@@ -830,7 +830,7 @@ static bool mac_decoder_last_frame_span(const mac_decoder_t* dec, uint32_t* last
 
 /*
  * Compute the maximum window size the caller MUST make available at
- * `blob` for a `mac_decoder_finish(blob, &remain, ...)` call. We
+ * `blob` for a `mac_decoder_submit_finish(blob, &remain, ...)` call. We
  * deliberately do not allocate — the contract is that the caller has
  * already done `memset(0, consumed_prefix)` and `memmove(tail_to_base)`
  * (see tools/convert.pull.c). With those done, `blob[0..need-1]` is a
@@ -838,7 +838,7 @@ static bool mac_decoder_last_frame_span(const mac_decoder_t* dec, uint32_t* last
  * `need` up to 4 and to at least one full last frame so the range coder
  * never reads past `*bytes` of meaningful data.
  */
-static bool mac_decoder_finish_window_size(const mac_decoder_t* dec, uint32_t user_bytes, uint32_t* window_bytes_out, mac_error_t** err)
+static bool mac_decoder_submit_done_window_size(const mac_decoder_t* dec, uint32_t user_bytes, uint32_t* window_bytes_out, mac_error_t** err)
 {
     /* Maximum of last-frame-bytes and user_bytes. Last-frame-bytes is the
        minimum the caller must hold so the trailing frame reads off a
@@ -864,7 +864,7 @@ static bool mac_decoder_push_finish(mac_decoder_t* dec, const uint8_t* blob, uin
                 return false;
         }
         uint32_t available = 0;
-        if (MAC_UNLIKELY(!mac_decoder_finish_window_size(dec, *bytes, &available, err))) {
+        if (MAC_UNLIKELY(!mac_decoder_submit_done_window_size(dec, *bytes, &available, err))) {
             if (!dec->sink->len) goto err;
             goto out;
         }
@@ -879,7 +879,7 @@ static bool mac_decoder_push_finish(mac_decoder_t* dec, const uint8_t* blob, uin
             dec->ape_file_pos += (available - remain);
         else if (!dec->sink->len) {
 err:
-            dec->handle.submit = mac_decoder_submit_finish;
+            dec->handle.submit = mac_decoder_submit_done;
             dec->state = E_DECODER_STATE_DONE;
             return false;
         }
@@ -888,7 +888,7 @@ out:
     if (!output) {
         *bytes = dec->sink->len;
         dec->state = E_DECODER_STATE_DONE;
-        dec->handle.submit = mac_decoder_submit_finish;
+        dec->handle.submit = mac_decoder_submit_done;
         return true;
     }
 
@@ -944,8 +944,8 @@ static bool mac_decoder_pull_submit_blocks_working(mac_decoder_t* dec, uint8_t**
             pull->prev = 0;
         }
         dec->state = E_DECODER_STATE_DONE;
-        dec->handle.submit = mac_decoder_submit_finish;
-        return mac_decoder_submit_finish(dec, NULL, pcm, bytes, err);
+        dec->handle.submit = mac_decoder_submit_done;
+        return mac_decoder_submit_done(dec, NULL, pcm, bytes, err);
     }
     uint32_t available = (uint32_t)read + pull->prev;
     uint32_t produced = available;
@@ -1041,7 +1041,7 @@ static bool mac_decoder_pull_finish(mac_decoder_t* dec, uint32_t* bytes, uint8_t
     if (!output) {
         *bytes = dec->sink->len;
         dec->state = E_DECODER_STATE_DONE;
-        dec->handle.submit = mac_decoder_submit_finish;
+        dec->handle.submit = mac_decoder_submit_done;
         return true;
     }
 
@@ -1219,7 +1219,7 @@ bool MAC_API mac_decoder_get_frames(mac_decoder_t* dec, uint64_t* frames, mac_er
 //  注意：
 //  1. 调用此函数后不能再调用 submit 以及带 *blob 参数
 //  2. process 模式不可使用
-bool MAC_API mac_decoder_finish(mac_decoder_t* dec, const uint8_t* blob, uint32_t* bytes, uint8_t** output, mac_error_t** err)
+bool MAC_API mac_decoder_submit_finish(mac_decoder_t* dec, const uint8_t* blob, uint32_t* bytes, uint8_t** output, mac_error_t** err)
 {
     mac_return_error_if_fail(dec && bytes, err, MAC_ERROR_BAD_PARAMETER);
     mac_return_error_if_true(E_DECODER_STATE_PROCESS == dec->state, err, MAC_ERROR_INVALID_OPERATION);
@@ -1374,11 +1374,11 @@ static bool mac_decoder_pull_process_frames_working(mac_decoder_t* dec, uint8_t*
 {
     (void)ape;
     (void)in_size;
-    if (!pcm) {
-        if (out_size) *out_size = 0;
-        return true;
-    }
-    mac_return_error_if_fail(out_size, err, MAC_ERROR_BAD_PARAMETER);
+    // if (!pcm) {
+    //     if (out_size) *out_size = 0;
+    //     return true;
+    // }
+    mac_return_error_if_fail(pcm && out_size, err, MAC_ERROR_BAD_PARAMETER);
     mac_decoder_pull_t* pull = dec->pull;
     mac_return_error_if_fail(pull, err, MAC_ERROR_OPERATION_FAILED);
 
@@ -1391,7 +1391,7 @@ static bool mac_decoder_pull_process_frames_working(mac_decoder_t* dec, uint8_t*
 #endif
         uint32_t spb = dec->wave.samples_per_block;
         uint32_t expect = misc_maxu(DEF_DECODE_BUFF_SIZE, spb * align);
-        for (;;) {
+        while (true) {
             if (dec->ape_frame_idx >= dec->ape_info.total_frames)
                 break; /* 所有帧已解码 */
             if (!pull->prev) {
@@ -1523,7 +1523,7 @@ static bool mac_decoder_pull_process_frames_prepare(mac_decoder_t* dec, uint8_t*
     mac_decoder_pull_t* pull = dec->pull;
     mac_return_error_if_fail(pull, err, MAC_ERROR_OPERATION_FAILED);
 
-    for (;;) {
+    while (true) {
         uint8_t* buff = pull->buff;
         uint32_t avail = pull->prev;
         if (avail < 4u) {
@@ -1536,6 +1536,7 @@ static bool mac_decoder_pull_process_frames_prepare(mac_decoder_t* dec, uint8_t*
             pull->prev = avail + (uint32_t)read;
             continue;
         }
+#ifdef _with_apef
         if (MAC_UNLIKELY(!memcmp(buff, "APEF", 4) || !memcmp(buff, "APE ", 4))) {
             mac_error_t* e = NULL;
             uint32_t data_offset = 0;
@@ -1561,6 +1562,7 @@ static bool mac_decoder_pull_process_frames_prepare(mac_decoder_t* dec, uint8_t*
             pull->prev = payload; /* APEF 头即刻消费 */
             break;
         }
+#endif
         /* 真实 .ape：解析头 + seek table（头留在窗口内、不消费） */
         mac_error_t* e = NULL;
         if (!mac_decoder_ensure_ape_parsed(dec, buff, pull->prev, &e)) {
@@ -1586,11 +1588,9 @@ static bool mac_decoder_pull_process_frames_prepare(mac_decoder_t* dec, uint8_t*
     /* 头解析成功：进入 PROCESS，挂上拉模式 working */
     dec->state = E_DECODER_STATE_PROCESS;
     dec->handle.process = mac_decoder_pull_process_frames_working;
-    if (!pcm) {
-        if (out_size) *out_size = 0;
-        return true;
-    }
-    return mac_decoder_pull_process_frames_working(dec, ape, in_size, pcm, out_size, err);
+    if (pcm && out_size) 
+        return mac_decoder_pull_process_frames_working(dec, ape, in_size, pcm, out_size, err);
+    return true;
 }
 /* ===== process 模式：公开入口 =====
  * 仅做参数/状态检查后按模式分派：
@@ -1609,6 +1609,23 @@ bool MAC_API mac_decoder_process_frames(mac_decoder_t* dec, uint8_t** ape, uint3
     }
     mac_return_error_if_true(E_DECODER_STATE_PROCESS != dec->state, err, MAC_ERROR_INVALID_OPERATION);
     return dec->handle.process(dec, ape, in_size, pcm, out_size, err);
+}
+
+bool MAC_API mac_decoder_process_finish(mac_decoder_t* dec, uint8_t** ape, uint32_t in_size, uint8_t* pcm, uint32_t* out_size, mac_error_t** err)
+{
+    mac_return_error_if_fail(dec, err, MAC_ERROR_BAD_PARAMETER);
+    mac_return_error_if_true(dec->state && E_DECODER_STATE_PROCESS != dec->state, err, MAC_ERROR_INVALID_OPERATION);
+    
+    if (MAC_LIKELY(mac_decoder_process_frames(dec, ape, in_size, pcm, out_size, err))) {
+        mac_decoder_reset_core(dec);
+        if (dec->pull)
+            dec->handle.submit = mac_decoder_pull_submit_blocks_prepare;
+        else
+            dec->handle.submit = mac_decoder_push_submit_blocks_prepare;
+        dec->state = E_DECODER_STATE_PREPARE;
+        return true;
+    }
+    return false;    
 }
 #pragma endregion // decoder
 #endif // MAC_TEST_APE

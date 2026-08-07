@@ -275,3 +275,174 @@ bool MAC_API mac_decoder_process_frames(mac_decoder_t* dec,
 6. 测试：decode.random.c 增加「直通 process 播放循环」（含容量不足、只够头、跨调用残帧）
 
 **总评：设计方向正确，`ape_working` 直通模式使其近乎「免费」。主要工作不是写解码逻辑，而是补容量协商、恢复模式位、以及明确 encoder/decoder 之间的格式不对称。**
+
+---
+
+## Q6: encoder process 模式直接构造完整 APE 容器的架构建议（2026-08-07）
+
+### 6.1 结论
+
+可以采用上游编码器常见的“先占位、持续写帧、结束时回填”策略，但有一个必要前提：**输出目标必须支持随机访问，或者库必须保存尚不能提交的容器前部/全部帧数据**。
+
+标准 APE 文件把 descriptor、header 和 seek table 放在帧数据之前。descriptor 中的帧区大小与 MD5、header 中的总帧数和最后一帧 blocks、seek table 的长度及每项偏移，最迟到 finish 才能完全确定。因此，已经通过现有 `mac_encoder_process_frames` 返回并被调用方立即发送或丢弃的字节，finish 无法再原地修正。仅在每次 process 中更新编码器内部的 header 副本并不能修正此前已经交给调用方的副本。
+
+建议把编码帧与容器落盘分成两层：
+
+```text
+PCM -> frame encoder -> frame record/offset accumulator -> seekable APE writer
+                                                       -> finish patch header
+```
+
+process 模式仍不使用当前 batch `sink` 缓存完整产物；它把帧立即写入调用方提供的可 seek 输出目标，并仅在内存中保留固定大小元数据、seek 项和编码器工作区。
+
+### 6.2 推荐模式：已知总 PCM 帧数时预留精确头部
+
+当 `mac_encoder_config_t.total_pcm_frames != 0` 时，可以在开始编码前精确计算：
+
+```c
+total_ape_frames = ceil(total_pcm_frames / samples_per_block);
+seek_bytes = total_ape_frames * sizeof(uint32_t);
+frames_offset = descriptor_bytes + header_bytes + seek_bytes + header_data_bytes;
+```
+
+推荐流程：
+
+1. **prepare**
+   - 验证 `total_pcm_frames`、`samples_per_block` 和 PCM 格式。
+   - 计算总 APE 帧数及 seek table 大小。
+   - 向可 seek 输出目标写入零占位的 descriptor、header、seek table 和可选 header data。
+   - 记录 `frames_offset`、当前输出位置、帧计数、累计 blocks、帧数据字节数和 MD5 状态。
+2. **每次 process**
+   - 只编码完整帧；不足一帧的 PCM 留给调用方，最后交给 process finish。
+   - 写帧前记录当前位置，转换为 APE seek 项并写入内存中的 seek 数组，或立即回填对应 seek 槽。
+   - 将编码后的帧直接写到 `frames_offset` 之后，不进入 batch sink。
+   - 更新 `total_frames`、`frames_bytes`、累计 PCM blocks、最后帧候选值和 MD5。
+3. **process finish**
+   - 编码最后不足一整帧的 PCM，确定 `final_frame_blocks`。
+   - 写 finish word、terminating data/tag（如果有）。
+   - 完成 MD5，构造最终 descriptor/header。
+   - seek 回文件起点，覆盖 descriptor/header/seek table 占位区，再 seek 回文件尾。
+   - flush；成功后进入 DONE。
+
+这种方案的内存复杂度为 `O(frame_work_buffer + frame_count)`；如果每个 seek 项在 process 时直接回填到输出目标，内存中的 seek table也可以降到 `O(1)`。
+
+### 6.3 总长度未知时不能安全预留任意 seek table
+
+`total_pcm_frames == 0` 时，帧数没有可靠上界。直接预留一个固定“大 seek table”有三个问题：
+
+- 预留不足时，后续扩容会移动整个帧区，所有 seek 值都需要调整；
+- 预留过大时，会在文件头和帧数据间留下非规范空洞，不能简单把未用区域保留在最终文件中；
+- 已经把帧数据交给顺序输出调用方后，库无法在 finish 时把帧区前移。
+
+因此未知总长度时建议只支持以下两种策略之一：
+
+#### 策略 A：临时帧存储，finish 时组装
+
+process 将编码帧写到临时文件、调用方 spool 或独立 frame sink；内存只保存 seek 相对偏移。finish 知道总帧数后，先写最终 descriptor/header/seek table，再顺序复制临时帧数据。
+
+优点是适用于不可 seek 的最终输出；缺点是需要二次 I/O，且不再是严格意义上的“编码后立即得到最终 APE 字节”。临时存储可由回调提供，避免库自行决定文件系统位置。
+
+#### 策略 B：要求调用方提供可重定位存储
+
+输出目标除 `write/seek` 外再提供 `insert/remove` 或 `truncate/move_range` 能力。finish 扩大或收缩头部后移动帧区，再修正 seek table。该接口复杂、不同 VFS 很难高效实现，不建议作为首选公共 API。
+
+**不建议**让当前顺序缓冲区式 `process_frames` 返回“临时 APE 文件片段”，然后期望 finish 只返回一个补丁：普通调用方无法把补丁应用到已经发送的流，且产物在 finish 前不是有效的标准 APE 文件。
+
+### 6.4 公共 API 分层建议
+
+保留现有自描述 APEF process 流作为纯顺序、低延迟传输格式；另增一个面向标准 APE 容器的 seekable writer 模式，不要让同一函数根据隐含条件改变输出格式。
+
+建议接口形态：
+
+```c
+typedef struct _mac_data_sink {
+    pfn_mac_notifyb         open;
+    pfn_mac_vfs_write       write;
+    pfn_mac_vfs_seek        seek;
+    pfn_mac_vfs_query_size  query;
+    pfn_mac_notify          close;
+} mac_data_sink_t;
+
+mac_encoder_t* mac_encoder_new_with_sink(
+    const mac_data_sink_t* sink,
+    const mac_encoder_config_t* cfg,
+    void* usd,
+    mac_error_t** err);
+
+bool mac_encoder_process_frames(...);
+bool mac_encoder_process_finish(...);
+```
+
+语义上应明确区分：
+
+| 模式 | 输出 | 是否标准 APE | 是否要求 seek | 库内缓存 |
+|---|---|---:|---:|---:|
+| batch submit/finish | finish 返回完整 blob | 是 | 否 | 完整容器 |
+| APEF process | 每次返回自描述帧包 | 否 | 否 | 不缓存产物 |
+| seekable APE process | 每帧直接写 data sink，finish 回填头 | 是 | 是 | 元数据/可选 seek 项 |
+| spool APE process | 每帧写临时 sink，finish 复制到最终 sink | 是 | 最终 sink 可顺序写 | 临时外部存储 |
+
+为避免 API 含混，seekable APE process 的 `process_frames` 最好只报告“消费的 PCM 字节数”和“写出的 APE 字节数”，而不再返回指向内部 APE 缓冲区的指针。写失败、seek 失败或短写统一返回 `MAC_ERROR_OPERATION_FAILED`，并使实例进入不可继续的错误状态。
+
+### 6.5 内部状态建议
+
+可新增独立于 `mac_misc_ape_builder_t` 的流式容器写入器：
+
+```c
+typedef struct _mac_ape_stream_writer {
+    mac_data_sink_t sink;
+    void* usd;
+    uint64_t frames_offset;
+    uint64_t output_pos;
+    uint64_t frames_bytes;
+    uint64_t total_pcm_frames;
+    uint32_t expected_frames;
+    uint32_t written_frames;
+    uint32_t final_frame_blocks;
+    uint32_t seek_bytes;
+    mac_md5_context_t md5;
+} mac_ape_stream_writer_t;
+```
+
+职责边界：
+
+- frame encoder 只负责 PCM → APE frame bytes；
+- stream writer 负责占位、seek 偏移、输出位置、MD5 和 finish 回填；
+- batch builder 继续负责内存 blob，不应为了复用而强迫 stream writer 写入 `c_byte_array_t`；
+- 两者共享 descriptor/header 序列化、seek 值计算和 final-frame 校验函数，避免形成两套容器格式逻辑。
+
+所有文件偏移和累计大小内部使用 `uint64_t`。若当前公开 APE 实现仍限制单源 4 GiB，应在写入或 seek 值超过可表示范围前返回明确错误，不能静默截断为 `uint32_t`。
+
+### 6.6 seek table 更新策略
+
+有两种可行实现：
+
+1. **内存累计，finish 一次回填**：实现简单，顺序写帧期间不需要频繁 seek；代价是每帧 4 或 8 字节内存。
+2. **每帧立即回填 seek 槽**：写帧前保存文件尾位置，seek 到对应槽写 offset，再 seek 回文件尾；内存最小，但每帧增加两次 seek，机械磁盘和远程 VFS 性能较差。
+
+推荐默认使用内存累计、finish 一次回填。以 73728 blocks/frame 计算，数小时音频的 seek table 通常也很小。只有极端低 `samples_per_block` 或受限设备才考虑逐项回填。
+
+“每次 process 时更新 header/descriptor”没有必要：这些字段在 finish 前都不是最终值，频繁回填会增加随机 I/O，却不能让未完成文件获得可靠的可播放性。process 阶段只更新**内存状态和 seek 累计值**；默认在 finish 一次性回填。若需要崩溃恢复，可增加可选 checkpoint 策略，而不应作为正常热路径。
+
+### 6.7 MD5、失败恢复与可见性
+
+- descriptor 的 MD5 必须覆盖与现有 builder 完全相同的范围和顺序；应提取公共 MD5 更新函数并用 batch 产物做逐字节对照测试。
+- 占位头写出后，输出目标在 finish 前不是完整有效文件。文档必须规定只有 process finish 成功后产物才可发布。
+- 推荐调用方先写临时路径，finish 成功后原子 rename；失败时 truncate 或删除临时文件。
+- process finish 应可检测 PCM 总帧数与配置不一致：已知总长度时，多数据返回 `MAC_ERROR_TOO_MUCH_DATA`，少数据返回 `MAC_ERROR_NO_DATA` 或新增更明确的长度不匹配错误。
+- finish 回填失败后不得继续 process；否则帧区和头部状态可能不一致。
+
+### 6.8 与上游策略的关系
+
+该方案与上游按文件写入的核心思路一致：先保留容器前部位置，编码期间持续写帧并记录 seek，结束时回到文件头写最终元数据。真正可复用的是**随机访问输出 + finish 回填**，而不是简单地在当前顺序 process 输出前放一个固定占位头。
+
+### 6.9 推荐实施顺序
+
+1. 从 `mac_misc_ape_builder_finalize` 提取 descriptor/header 序列化、seek 计算和 MD5 公共逻辑。
+2. 新增内部 `mac_ape_stream_writer_t`，先只支持 `total_pcm_frames != 0` 的精确预留模式。
+3. 新增 seekable data sink 构造入口和 `mac_encoder_process_finish`，保持现有 APEF process API 行为不变。
+4. 增加 batch 与 seekable-process 的逐字节一致性测试，包括单帧、多帧、短末帧、mono/stereo 和不同压缩等级。
+5. 增加短写、seek 失败、finish 回填失败、总帧数不一致及 4 GiB 边界测试。
+6. 确有未知长度需求后，再增加外部 spool 模式；不要先实现固定超大占位或帧区整体搬移。
+
+**建议结论：可以做，而且适合需要边编码边落盘、但不希望把完整 APE 缓存在内存中的场景。首版应限定“已知总 PCM 帧数 + 可 seek 输出目标”，finish 只做末帧编码和一次性头部回填；未知总长度改走外部 spool。现有顺序 APEF process 模式继续保留，用于网络传输和不可 seek 输出。**

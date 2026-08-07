@@ -524,7 +524,7 @@ bool MAC_API mac_decoder_get_format(mac_decoder_t* dec, mac_wavefmt_t* wfe, mac_
  *                decoder 重置为 PREPARE 状态，等下一次 submit 可重新解析新流（仅 push 模型，
  *                对应 new_full/new_with_config 给的 fmt 不重置——与 encoder 行为对齐）。
  */
-bool MAC_API mac_decoder_finish(mac_decoder_t* dec, const uint8_t* blob, uint32_t* bytes, uint8_t** output, mac_error_t** err)
+bool MAC_API mac_decoder_submit_finish(mac_decoder_t* dec, const uint8_t* blob, uint32_t* bytes, uint8_t** output, mac_error_t** err)
 {
     mac_return_error_if_fail(dec && bytes, err, MAC_ERROR_BAD_PARAMETER);
     if (dec->pull) {

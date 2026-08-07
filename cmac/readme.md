@@ -30,11 +30,11 @@ int main() {
     //  2: feed data to the `decoder`
     //  you can split and feed multiple times or just once with all
     uint32_t wav_file_size = ape_file_size;
-    mac_decoder_finish(dec, ape_bytes, &wav_file_size, NULL, NULL);
+    mac_decoder_submit_finish(dec, ape_bytes, &wav_file_size, NULL, NULL);
     mac_wavefmt_t fmt = {};
     uint8_t* wav_bytes = malloc(wav_file_size);
     mac_decoder_get_format(dec, &fmt, NULL);
-    mac_decoder_finish(dec, NULL, &wav_file_size, &wav_bytes, NULL);
+    mac_decoder_submit_finish(dec, NULL, &wav_file_size, &wav_bytes, NULL);
     //
     //  done!
     //  wav_bytes is the PCM data of ape file.
@@ -70,12 +70,14 @@ bool mac_decoder_submit_frames(mac_decoder_t* dec, uint8_t** ape, const uint8_t*
 //
 //  获取产物
 bool mac_encoder_finish(mac_encoder_t* enc, const uint8_t* pcm_tail, uint32_t* bytes, uint8_t** output, mac_error_t** err);
-bool mac_decoder_finish(mac_decoder_t* dec, const uint8_t* ape, uint32_t* bytes, uint8_t** output, mac_error_t** err);
+bool mac_decoder_submit_finish(mac_decoder_t* dec, const uint8_t* ape, uint32_t* bytes, uint8_t** output, mac_error_t** err);
 
 //
-//  提交数据同时获取产物
+//  提交数据同时获取产物（不使用库内缓存）
+bool mac_decoder_process_frames(mac_decoder_t* dec, uint8_t** ape, uint32_t in_size, uint8_t* pcm, uint32_t* out_size, mac_error_t** err);
 
-
+//  完成 process 模式；可在同一次调用中处理最后的输入，参数语义与 process_frames 相同
+bool mac_decoder_process_finish(mac_decoder_t* dec, uint8_t** ape, uint32_t in_size, uint8_t* pcm, uint32_t* out_size, mac_error_t** err);
 ```
 
 #### 推
@@ -109,7 +111,7 @@ bool mac_decoder_submit_frames(mac_decoder_t* dec, uint8_t** ape, const uint8_t*
 //  在通过此函数提交数据且解码此数据过程中出错时，会设置 err 且：
 //  1 如果有缓存的产物，返回 true，输出缓存
 //  2 如果没有缓存产物，返回 false
-bool mac_decoder_finish(mac_decoder_t* dec, const uint8_t* ape, uint32_t* bytes, uint8_t** output, mac_error_t** err);
+bool mac_decoder_submit_finish(mac_decoder_t* dec, const uint8_t* ape, uint32_t* bytes, uint8_t** output, mac_error_t** err);
 
 ```
 
@@ -133,7 +135,7 @@ bool mac_decoder_submit_frames(mac_decoder_t* dec, uint8_t** ape, const uint8_t*
 //  调用此函数时会持续调用用户提供的 read 直到此函数返回 <= 0
 //  解码已缓存的数据并输出
 //  注意如果有已缓存的产物，即使 read 失败也不会报错
-bool mac_decoder_finish(mac_decoder_t* dec, const uint8_t* ape, uint32_t* bytes, uint8_t** output, mac_error_t** err);
+bool mac_decoder_submit_finish(mac_decoder_t* dec, const uint8_t* ape, uint32_t* bytes, uint8_t** output, mac_error_t** err);
 ```
 
 ### 高级 API
