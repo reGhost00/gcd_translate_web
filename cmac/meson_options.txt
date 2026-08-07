@@ -1,0 +1,2 @@
+option('build_covert', type : 'boolean', value : true, description : 'build covert test tool')
+option('build_player', type : 'boolean', value : true, description : 'build player test tool')
