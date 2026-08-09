@@ -560,19 +560,21 @@ static bool dec_push_submit_driver(mac_decoder_t* dec, const uint8_t* ape, uint3
     size_t consumed = 0;
     uint32_t chunk = 1u + (uint32_t)(rand() % CHUNK_FIXED);
     bool ok = true;
+    mac_error_t* err = NULL;
     while (consumed < ape_size)
     {
+        // mac_error_t* err = NULL;
         uint8_t* curr = file_buff + consumed;
         uint32_t left = ape_size - (uint32_t)consumed;
         uint32_t bytes = chunk < left ? chunk : left;
         uint8_t* p = curr;
-        mac_error_t* err = NULL;
         if (!mac_decoder_submit_frames(dec, &p, NULL, &bytes, &err))
         {
+            // printf("err: %p\n", err);
             if (err && err->code == MAC_NEED_MORE_DATA)
             {
-                mac_error_free(err);
-                err = NULL;
+                // mac_error_free(err);
+                // err = NULL;
                 if (chunk < left)
                 {
                     chunk = chunk > (left / 2u) ? left : (chunk * 2u);
@@ -582,7 +584,8 @@ static bool dec_push_submit_driver(mac_decoder_t* dec, const uint8_t* ape, uint3
             }
             if (err)
             {
-                mac_error_print_and_free(err);
+                printf("err: %s\n", err->message);
+                // mac_error_print_and_free(err);
             }
             ok = false;
             break;
@@ -590,7 +593,7 @@ static bool dec_push_submit_driver(mac_decoder_t* dec, const uint8_t* ape, uint3
         consumed += (uint32_t)(p - curr);
         chunk = 1u + (uint32_t)(rand() % CHUNK_FIXED);
     }
-
+    mac_error_free(err);
     if (ok)
     {
         uint32_t remain = ape_size - (uint32_t)consumed;
@@ -600,7 +603,7 @@ static bool dec_push_submit_driver(mac_decoder_t* dec, const uint8_t* ape, uint3
             memmove(file_buff, file_buff + consumed, remain);
         }
         uint32_t pcm_bytes = remain;
-        mac_error_t* err = NULL;
+        err = NULL;
         if (!mac_decoder_submit_finish(dec, remain ? file_buff : NULL, &pcm_bytes, NULL, &err))
         {
             if (err)

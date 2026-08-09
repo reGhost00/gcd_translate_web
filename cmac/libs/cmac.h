@@ -445,29 +445,35 @@ bool MAC_API mac_encoder_get_format(mac_encoder_t* enc, mac_wavefmt_t* wfe, mac_
  * \return true on success / recoverable `NEED_MORE`.
  */
 bool MAC_API mac_encoder_submit_frames(mac_encoder_t* enc, uint8_t** pcm, const uint8_t** blob, uint32_t* bytes, mac_error_t** err);
+bool MAC_API mac_encoder_submit_finish(mac_encoder_t* enc, const uint8_t* blob, uint32_t* bytes, uint8_t** output, mac_error_t** err);
 
 /**
- * Streaming encode — exclusive with `submit_frames` / `finish()`.
+ * Unbuffered process-mode encoding, exclusive with batch submit/finish.
+ * Encoded intermediate bytes are written directly to the caller buffer and
+ * are an opaque, library-private representation rather than a complete APE
+ * container. The caller must concatenate every successful call's output in
+ * order and retain the complete sequence for `mac_encoder_process_finish`.
  *
- * The first successful call emits a 20-byte `APEF` stream header,
- * then one or more self-framed packets:
+ * Every call before the last must contain whole `samples_per_block` frames;
+ * only the final call may encode a short frame.
  *
- *   `[frame_bytes u32][pcm_frames u32][frame_body bytes]`
- *
- * `frame_body` is the raw output of the frame codec (the same bytes
- * batch mode would otherwise stage in its internal sink / builder).
- *
- * \param[in,out] pcm    in: PCM byte window; out: advanced past the
- *                       consumed whole samples.
- * \param[out]    ape    writable caller-owned output buffer. The
- *                       pointer itself is left unchanged.
- * \param[in,out] bytes  in: PCM byte count available at `*pcm`; out:
- *                       process-stream bytes written to `*ape`.
- *
- * The caller must not mix process mode with batch mode on the same
- * handle without `mac_encoder_reset_all()`.
+ * \param[in,out] pcm    input PCM window; advanced past consumed samples.
+ * \param[out]    ape    caller-owned buffer receiving opaque intermediate data.
+ * \param[in,out] bytes  in: PCM bytes available; out: intermediate bytes written.
  */
 bool MAC_API mac_encoder_process_frames(mac_encoder_t* enc, uint8_t** pcm, uint8_t** ape, uint32_t* bytes, mac_error_t** err);
+
+/**
+ * Finish process-mode encoding and build a normal APE container.
+ *
+ * `process` must contain the complete concatenation of all bytes returned by
+ * every preceding `mac_encoder_process_frames` call on this encoder. The
+ * intermediate representation is accepted only by this function and must
+ * never be stored or exposed as an APE file. On success `*output` receives a
+ * complete caller-owned APE blob, released with `mac_misc_free`, and `*bytes`
+ * is replaced with its size.
+ */
+bool MAC_API mac_encoder_process_finish(mac_encoder_t* enc, const uint8_t* process, uint32_t* bytes, uint8_t** output, mac_error_t** err);
 
 /**
  * Finalize encoding. Two call patterns:
@@ -493,10 +499,7 @@ bool MAC_API mac_encoder_process_frames(mac_encoder_t* enc, uint8_t** pcm, uint8
 bool MAC_API mac_encoder_finish(mac_encoder_t* enc, const uint8_t* blob, uint32_t* bytes, uint8_t** output, mac_error_t** err);
 
 /** Discard every cached state; reuse the encoder for a new stream. */
-void MAC_API mac_encoder_reset_all(mac_encoder_t* enc);
-
-/** Discard only the cached APE product. */
-void MAC_API mac_encoder_reset_cache(mac_encoder_t* enc);
+void MAC_API mac_encoder_reset(mac_encoder_t* enc);
 
 #pragma endregion // codec_encoder
 #pragma region codec_decoder

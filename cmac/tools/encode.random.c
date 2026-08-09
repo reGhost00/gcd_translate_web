@@ -35,6 +35,7 @@
 
 #define FN_CNT 9
 #define CHUNK_FIXED 262144u
+#define SUBMIT_HINT_RANDOM(rng) ((uint32_t)(((uint64_t)(rng) & 0xFFFFu) + 1u))
 
 typedef struct _pcm16 {
     int16_t* data;
@@ -361,11 +362,13 @@ static bool ffmpeg_decode_file(const char* path, pcm16_t* pcm)
     AVFormatContext* fmt = NULL;
     if (P_UNLIKELY(avformat_open_input(&fmt, path, NULL, NULL) != 0))
     {
+        fprintf(stderr, "ffmpeg_decode_file: open failed\n");
         return false;
     }
     ffmpeg_dec_t d;
     if (P_UNLIKELY(!ffmpeg_dec_open(fmt, &d)))
     {
+        fprintf(stderr, "ffmpeg decode: open/stream failed\n");
         avformat_close_input(&fmt);
         return false;
     }
@@ -813,11 +816,10 @@ static bool push_chunked_driver(mac_encoder_t* enc, const uint8_t* data, size_t 
         {
             break;
         }
-
         uint8_t* p = stage;
         uint32_t n = avail;
         mac_error_t* e = NULL;
-        if (!mac_encoder_submit_frames(enc, &p, NULL, &n, &e))
+        if (!mac_encoder_submit_frames(enc, &p, NULL, &n, &e) || e)
         {
             mac_error_code_e code = e ? e->code : MAC_ERROR_UNDEFINED;
             mac_error_free(e);
@@ -835,17 +837,29 @@ static bool push_chunked_driver(mac_encoder_t* enc, const uint8_t* data, size_t 
         uint32_t consumed = (uint32_t)(p - stage);
         avail -= consumed;
         memmove(stage, p, avail);
+        if (!consumed && !n)
+        {
+            /* submit returned success but made no progress. This is legal
+             * when the encoder just consumed the file header (prepare) and
+             * the leftover PCM is below one whole frame: the next chunk may
+             * complete it, so only give up when the input is exhausted. */
+            if (pos < size)
+            {
+                continue;
+            }
+            break; /* no more input; leave the tail to finish() */
+        }
     }
 
     if (ok)
     {
         mac_error_t* e = NULL;
         uint32_t tail = avail;
-        if (!mac_encoder_finish(enc, avail ? stage : NULL, &tail, NULL, &e))
+        if (!mac_encoder_submit_finish(enc, avail ? stage : NULL, &tail, NULL, &e))
         {
             ok = false;
         }
-        else if (!mac_encoder_finish(enc, NULL, &r->ape_size, &r->ape, &e))
+        else if (!mac_encoder_submit_finish(enc, NULL, &r->ape_size, &r->ape, &e))
         {
             ok = false;
         }
@@ -867,7 +881,7 @@ static bool push_finish_driver(mac_encoder_t* enc, const uint8_t* data, size_t s
 {
     mac_error_t* e = NULL;
     uint32_t sz = (uint32_t)size;
-    if (!mac_encoder_finish(enc, size ? data : NULL, &sz, NULL, &e))
+    if (!mac_encoder_submit_finish(enc, size ? data : NULL, &sz, NULL, &e))
     {
         if (e)
         {
@@ -875,7 +889,7 @@ static bool push_finish_driver(mac_encoder_t* enc, const uint8_t* data, size_t s
         }
         return false;
     }
-    if (!mac_encoder_finish(enc, NULL, &r->ape_size, &r->ape, &e))
+    if (!mac_encoder_submit_finish(enc, NULL, &r->ape_size, &r->ape, &e))
     {
         if (e)
         {
@@ -891,34 +905,39 @@ static bool push_finish_driver(mac_encoder_t* enc, const uint8_t* data, size_t s
  * then let finish() handle the leftover tail and steal the product. */
 static bool pull_chunked_driver(mac_encoder_t* enc, convert_result_t* r)
 {
+    uint32_t iter = 0;
     for (;;)
     {
-        uint8_t* dummy = NULL;
-        uint32_t want = (uint32_t)rand(); /* random bytes (requirement) */
+        uint32_t want = SUBMIT_HINT_RANDOM(rand()); /* bounded 1..65536 size hint */
         mac_error_t* e = NULL;
-        if (!mac_encoder_submit_frames(enc, &dummy, NULL, &want, &e))
+        if (!mac_encoder_submit_frames(enc, NULL, NULL, &want, &e))
         {
             if (!e)
             {
                 return false;
             }
             mac_error_code_e code = e->code;
+            mac_error_free(e);
             if (code == MAC_EOF)
             {
-                mac_error_free(e);
                 break;
             }
             if (code == MAC_NEED_MORE_DATA)
             {
-                mac_error_free(e);
+                if (++iter > 1024)
+                {
+                    fprintf(stderr, "pull_chunked_driver: NEED_MORE_DATA runaway\n");
+                    return false;
+                }
                 continue;
             }
             mac_error_print_and_free(e);
             return false;
         }
+        iter = 0;
     }
     mac_error_t* e = NULL;
-    if (!mac_encoder_finish(enc, NULL, &r->ape_size, &r->ape, &e))
+    if (!mac_encoder_submit_finish(enc, NULL, &r->ape_size, &r->ape, &e))
     {
         if (e)
         {
@@ -934,7 +953,7 @@ static bool pull_chunked_driver(mac_encoder_t* enc, convert_result_t* r)
 static bool pull_finish_driver(mac_encoder_t* enc, convert_result_t* r)
 {
     mac_error_t* e = NULL;
-    if (!mac_encoder_finish(enc, NULL, &r->ape_size, &r->ape, &e))
+    if (!mac_encoder_submit_finish(enc, NULL, &r->ape_size, &r->ape, &e))
     {
         if (e)
         {
@@ -983,6 +1002,8 @@ static bool process_driver(mac_encoder_t* enc, const uint8_t* data, size_t size,
             pos += take;
             avail += take;
         }
+        if (pos < size)
+            continue;
 
         if (!avail)
         {
@@ -1035,7 +1056,22 @@ static bool process_driver(mac_encoder_t* enc, const uint8_t* data, size_t size,
     }
 
     p_free(stage);
-    return ok;
+    if (!ok)
+        return false;
+    uint32_t ape_bytes = r->ape_size;
+    uint8_t* ape = NULL;
+    mac_error_t* finish_err = NULL;
+    if (!mac_encoder_process_finish(enc, r->ape, &ape_bytes, &ape, &finish_err))
+    {
+        if (finish_err)
+            mac_error_print_and_free(finish_err);
+        return false;
+    }
+    p_free(r->ape);
+    r->ape = ape;
+    r->ape_size = ape_bytes;
+    r->ape_mac_owned = true;
+    return true;
 }
 
 /* ========================================================================== */
@@ -1056,6 +1092,7 @@ static bool load_input(const char* path, input_t* in)
     uint8_t* file = read_file(path, &in->size);
     if (P_UNLIKELY(!file))
     {
+        fprintf(stderr, "load_input: read_file failed\n");
         return false;
     }
     pcm16_t pv = {0};
@@ -1068,8 +1105,10 @@ static bool load_input(const char* path, input_t* in)
         return true;
     }
     p_free(file);
+    fprintf(stderr, "load_input: wav_parse failed, trying ffmpeg\n");
     if (P_UNLIKELY(!ffmpeg_decode_file(path, &in->pcm)))
     {
+        fprintf(stderr, "load_input: ffmpeg decode failed\n");
         return false;
     }
     in->data = (const uint8_t*)in->pcm.data;
@@ -1080,6 +1119,7 @@ static bool load_input(const char* path, input_t* in)
 /* 1: push, chunked submit, fixed chunks */
 static bool core_push_submit(const input_t* in, convert_result_t* r)
 {
+    printf("%s\n", __func__);
     mac_error_t* e = NULL;
     mac_encoder_t* enc = in->is_wav ? mac_encoder_new() : (mac_encoder_t*)NULL;
     if (!enc)
@@ -1132,7 +1172,6 @@ static bool core_source_submit(const input_t* in, convert_result_t* r)
     mac_data_source_t ds = {0};
     ds.read = blob_src_read;
     ds.close = blob_src_close;
-
     mac_error_t* e = NULL;
     mac_encoder_t* enc = in->is_wav ? mac_encoder_new_with_source(&ds, &bs) : (mac_encoder_t*)NULL;
     if (!enc)
@@ -1364,138 +1403,6 @@ static const convert_wav_fn g_wav_fns[4] = {
     test_convert_wav_source_finish_with_cmac,
 };
 
-static bool decode_process_stream(const uint8_t* data, uint32_t size, const pcm16_t* src, pcm16_t* out)
-{
-    mac_decoder_t* dec = mac_decoder_new();
-    if (P_UNLIKELY(!dec))
-    {
-        return false;
-    }
-    uint64_t total_pcm_bytes = src->frames * src->channels * 2u;
-    uint8_t* pcm = p_malloc(total_pcm_bytes ? (size_t)total_pcm_bytes : 1u);
-    if (P_UNLIKELY(!pcm))
-    {
-        mac_decoder_free(dec);
-        return false;
-    }
-
-    uint8_t* curr = (uint8_t*)data;
-    uint32_t left = size;
-    uint32_t produced_total = 0;
-    bool ok = true;
-    while (left)
-    {
-        uint8_t* ape_cur = curr;
-        uint32_t n = left;
-        uint32_t room = (uint32_t)(total_pcm_bytes - produced_total);
-        mac_error_t* e = NULL;
-        if (!mac_decoder_process_frames(dec, &ape_cur, n, pcm + produced_total, &room, &e))
-        {
-            if (e)
-            {
-                mac_error_print_and_free(e);
-            }
-            ok = false;
-            break;
-        }
-        uint32_t consumed = (uint32_t)(ape_cur - curr);
-        if (!consumed && !room)
-        {
-            ok = false;
-            break;
-        }
-        curr = ape_cur;
-        left -= consumed;
-        produced_total += room;
-    }
-
-    mac_decoder_free(dec);
-    if (!ok)
-    {
-        p_free(pcm);
-        return false;
-    }
-    out->data = (int16_t*)pcm;
-    out->frames = src->channels ? produced_total / (src->channels * 2u) : 0;
-    out->sample_rate = src->sample_rate;
-    out->channels = src->channels;
-    out->owned = true;
-    return true;
-}
-
-/* Same as decode_process_stream but with a pull source
- * (mac_decoder_new_with_source): the library reads the APEF stream from
- * src->read() itself; ape/in_size args are ignored. */
-static bool decode_process_stream_pull(const uint8_t* data, uint32_t size, const pcm16_t* src, pcm16_t* out)
-{
-    blob_src_t bs = { data, size, 0 };
-    mac_data_source_t ds = {0};
-    ds.read = blob_src_read;
-    ds.close = blob_src_close;
-    mac_decoder_t* dec = mac_decoder_new_with_source(&ds, &bs);
-    if (P_UNLIKELY(!dec))
-    {
-        return false;
-    }
-    uint64_t total_pcm_bytes = src->frames * src->channels * 2u;
-    uint32_t capacity = 1u + (uint32_t)(rand() % 64u);
-    uint8_t* pcm = p_malloc(capacity);
-    if (P_UNLIKELY(!pcm))
-    {
-        mac_decoder_free(dec);
-        return false;
-    }
-
-    uint32_t produced = 0;
-    bool ok = true;
-    for (;;)
-    {
-        uint32_t room = capacity - produced;
-        mac_error_t* e = NULL;
-        if (!mac_decoder_process_frames(dec, NULL, 0, pcm + produced, &room, &e))
-        {
-            if (e && e->code == MAC_NEED_MORE_SPACE)
-            {
-                uint32_t need = room + produced;
-                uint8_t* nb = p_realloc(pcm, need);
-                mac_error_free(e);
-                if (P_UNLIKELY(!nb))
-                {
-                    ok = false;
-                    break;
-                }
-                pcm = nb;
-                capacity = need;
-                continue;
-            }
-            if (e)
-            {
-                mac_error_print_and_free(e);
-            }
-            ok = false;
-            break;
-        }
-        if (!room)
-        {
-            break; /* 源码读尽（EOF） */
-        }
-        produced += room;
-    }
-
-    mac_decoder_free(dec);
-    if (!ok)
-    {
-        p_free(pcm);
-        return false;
-    }
-    out->data = (int16_t*)pcm;
-    out->frames = src->channels ? produced / (src->channels * 2u) : 0;
-    out->sample_rate = src->sample_rate;
-    out->channels = src->channels;
-    out->owned = true;
-    return true;
-}
-
 /* ========================================================================== */
 /*                                  verification                              */
 /* ========================================================================== */
@@ -1526,45 +1433,6 @@ static void verify_ape(const convert_result_t* r, const char* tag)
     {
         printf("  %s: ffmpeg decode FAILED\n", tag);
     }
-}
-
-static void verify_process_stream(const convert_result_t* r, const char* tag)
-{
-    if (P_UNLIKELY(!r->ape || !r->ape_size))
-    {
-        printf("  %s: no process stream produced\n", tag);
-        return;
-    }
-    pcm16_t dec = {0};
-    if (!decode_process_stream(r->ape, r->ape_size, &r->pcm, &dec))
-    {
-        printf("  %s: process decode FAILED\n", tag);
-        return;
-    }
-    bool same = dec.frames == r->pcm.frames && dec.channels == r->pcm.channels &&
-                dec.sample_rate == r->pcm.sample_rate &&
-                (dec.frames == 0 ||
-                 memcmp(dec.data, r->pcm.data, (size_t)(dec.frames * dec.channels * 2)) == 0);
-    printf("  %s: process PCM roundtrip %s  (decoded %llu frames %u Hz %u ch vs source %llu frames %u Hz %u ch)\n",
-           tag, same ? "MATCH" : "MISMATCH", (unsigned long long)dec.frames, dec.sample_rate, dec.channels,
-           (unsigned long long)r->pcm.frames, r->pcm.sample_rate, r->pcm.channels);
-    p_free(dec.data);
-
-    /* 同一条 APEF 流走拉模式（pull source）再解一遍。 */
-    pcm16_t decp = {0};
-    if (!decode_process_stream_pull(r->ape, r->ape_size, &r->pcm, &decp))
-    {
-        printf("  %s: process pull roundtrip FAILED\n", tag);
-        return;
-    }
-    bool samep = decp.frames == r->pcm.frames && decp.channels == r->pcm.channels &&
-                 decp.sample_rate == r->pcm.sample_rate &&
-                 (decp.frames == 0 ||
-                  memcmp(decp.data, r->pcm.data, (size_t)(decp.frames * decp.channels * 2)) == 0);
-    printf("  %s: process pull PCM roundtrip %s  (decoded %llu frames %u Hz %u ch vs source %llu frames %u Hz %u ch)\n",
-           tag, samep ? "MATCH" : "MISMATCH", (unsigned long long)decp.frames, decp.sample_rate, decp.channels,
-           (unsigned long long)r->pcm.frames, r->pcm.sample_rate, r->pcm.channels);
-    p_free(decp.data);
 }
 
 static void result_cleanup(convert_result_t* r)
@@ -1638,14 +1506,7 @@ static void handle_file(const char* path, int type)
 
     if (ok)
     {
-        if (fn == 9)
-        {
-            verify_process_stream(&r, g_fn_names[fn - 1]);
-        }
-        else
-        {
-            verify_ape(&r, g_fn_names[fn - 1]);
-        }
+        verify_ape(&r, g_fn_names[fn - 1]);
     }
     else
     {
@@ -1893,14 +1754,7 @@ static void test_from_blob(int type)
 
     if (ok)
     {
-        if (fn == 9)
-        {
-            verify_process_stream(&r, g_fn_names[fn - 1]);
-        }
-        else
-        {
-            verify_ape(&r, g_fn_names[fn - 1]);
-        }
+        verify_ape(&r, g_fn_names[fn - 1]);
     }
     else
     {
@@ -1923,7 +1777,7 @@ static void usage(const char* prog)
             "  6 test_convert_wav_push_finish_with_cmac   (wav bytes, mac_encoder_new, finish all)\n"
             "  7 test_convert_wav_source_submit_with_cmac (wav bytes, mac_encoder_new, chunked submit random bytes)\n"
             "  8 test_convert_wav_source_finish_with_cmac (wav bytes, mac_encoder_new, finish all)\n"
-            "  9 test_convert_process_with_cmac           (process stream, no sink/finish, roundtrip via decoder_process)\n"
+            "  9 test_convert_process_with_cmac           (chunked process encoding, process_finish -> standard APE)\n"
             "\n"
             "wav input -> mac_encoder_new (PREPARE, probes the WAV header)\n"
             "other input -> decoded to PCM16, mac_encoder_new_with_config (WORKING)\n"

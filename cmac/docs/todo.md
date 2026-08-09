@@ -157,3 +157,24 @@ typedef struct _misc_wave_header {
 3 库暴露了容器相关的操作 mac_misc_ape_builder** 问题是这些方法是否有必要暴露？
 4 mac_encoder_pull_finish 和 mac_encoder_push_finish 之间看上去好像差异很大，具体有哪些差异？这种差异是合理的吗？
 在 prepare / working 阶段，推挽的逻辑都是调用户提供的 read 函数，缓存然后调 push 的对应函数。finish 能不能也这样？
+
+## Encoder process APE 封装
+
+- APEF 仅作为 `mac_encoder_process_frames` 的库内临时表达，不能当作标准 APE 暴露或使用。
+- `mac_encoder_process_finish` 接收此前所有 process 调用产物的完整、有序拼接，并使用 APE builder 生成标准 APE。
+- 只有最后一帧允许少于 `samples_per_block`；中间短帧、截断数据和配置不匹配必须报错。
+- `encode.random.c` 的 process 测试最终统一通过标准 APE 验证，不再包含 decoder process 回环测试。
+- 后续补充截断 APEF、重复 finish、短帧、MD5 和输出 PCM 一致性测试。
+
+## Encoder process / submit 验证（已修 bug）
+
+- `encode.random.c` 类型 1-9 全部通过（`-type 1..9 <wav>`，PCM roundtrip MATCH）。
+- 修复 `push_chunked_driver` 卡死：原先 `avail < CHUNK_FIXED` 限制累积，而 working 按整帧
+  （`spb*align`=294912 B）判定 `MAC_NEED_MORE_DATA`，`CHUNK_FIXED`=262144B 永远差一截 → 死循环。
+  现在只要 `pos < size` 就继续累积，NEED_MORE 时不再原地打转。
+- 修复 `mac_encoder_push_process_frames_prepare`：此前把 `*bytes` 写成剩余 PCM 字节数而不是
+  20 字节 APEF 头长度，导致 driver 把垃圾数据接到头后面，`process_finish` 报 INVALID_INPUT_FILE。
+- 修复 `mac_encoder_pull_process_frames_*`：working 每轮都重复写 APEF 头；现改为 prepare 只写一次头，
+  working 只写帧。
+- 已知限制（非回归）：`wav_parse` 只接受 PCM16 WAV；`3rd Party/Croatian_Rhapsody_马克西姆.wav`
+  （IMA ADPCM, fmt=17）和 v3.97 旧格式 .ape（Eagles / Carpenters）按设计被拒绝。

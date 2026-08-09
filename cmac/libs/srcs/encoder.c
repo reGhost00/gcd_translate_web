@@ -1,5 +1,3 @@
-#ifdef MAC_TEST_APE
-#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -81,11 +79,11 @@ typedef enum _mac_encoder_state {
     E_ENCODER_STATE_DONE
 } mac_encoder_state_e;
 
-typedef enum _mac_encoder_api_mode {
-    E_ENCODER_API_MODE_NONE,
-    E_ENCODER_API_MODE_BATCH,
-    E_ENCODER_API_MODE_PROCESS
-} mac_encoder_api_mode_e;
+// typedef enum _mac_encoder_api_mode {
+//     E_ENCODER_API_MODE_NONE,
+//     E_ENCODER_API_MODE_BATCH,
+//     E_ENCODER_API_MODE_PROCESS
+// } mac_encoder_api_mode_e;
 
 typedef struct _mac_encoder_pull {
     mac_data_source_t src;   // user's data source
@@ -95,9 +93,18 @@ typedef struct _mac_encoder_pull {
     void* usd;
 } mac_encoder_pull_t;
 
+/* submit/finish 模式与 process 模式共用同一函数指针槽（互斥分派）：
+ *  - 编码实例创建/重置后 handle.submit = 对应模式的 prepare（push 或 pull）；
+ *  - process 模式首次调用成功后 handle.process 写入对应模式的 working，
+ *    与 submit 互斥（状态机 PREPARE→PROCESS 保证）。 */
+typedef union _mac_encode_handle {
+    typeof(&mac_encoder_submit_frames) submit;
+    typeof(&mac_encoder_process_frames) process;
+} mac_encode_handle_u;
+
 typedef struct _mac_encoder {
     mac_encoder_config_t cfg;
-    typeof(&mac_encoder_submit_frames) submit;
+    mac_encode_handle_u handle;
     c_byte_array_t*     sink;          // APE product staging
     misc_ape_builder_t* ape_builder;   // built lazily in PREPARE
     mac_frame_stream_t  ape_stream;    // pair with ape_builder
@@ -105,7 +112,6 @@ typedef struct _mac_encoder {
 
     uint64_t    frames;        // PCM frames encoded
     mac_encoder_state_e state;
-    mac_encoder_api_mode_e mode;
     misc_ape_builder_levels_e compression_level;
     uint32_t    last_frame_blocks;
     atomic_uint_fast32_t ref;
@@ -202,9 +208,8 @@ static bool mac_encoder_append_pcm_frame(mac_encoder_t* enc, const uint8_t* pcm,
     return true;
 }
 #pragma endregion // encoder_container_wrapper
-
 #pragma region encoder_init
-
+#pragma region encoder_core
 typedef struct _mac_pcm_wave_info {
     mac_wavefmt_t fmt;
     uint32_t data_offset;
@@ -212,6 +217,11 @@ typedef struct _mac_pcm_wave_info {
 } mac_pcm_wave_info_t;
 
 static bool mac_encoder_init_from_wave(mac_encoder_t* enc, const mac_pcm_wave_info_t* info, mac_error_t** err);
+
+static bool mac_encoder_push_process_frames_working(mac_encoder_t* enc, uint8_t** pcm, uint8_t** ape, uint32_t* bytes, mac_error_t** err);
+static bool mac_encoder_push_process_frames_prepare(mac_encoder_t* enc, uint8_t** pcm, uint8_t** ape, uint32_t* bytes, mac_error_t** err);
+static bool mac_encoder_pull_process_frames_working(mac_encoder_t* enc, uint8_t** pcm, uint8_t** ape, uint32_t* bytes, mac_error_t** err);
+static bool mac_encoder_pull_process_frames_prepare(mac_encoder_t* enc, uint8_t** pcm, uint8_t** ape, uint32_t* bytes, mac_error_t** err);
 
 static uint16_t misc_wave_rd_u16_le(const uint8_t* p)
 {
@@ -302,15 +312,20 @@ static bool misc_encoder_try_parse_header(const uint8_t* data, uint64_t bytes, m
     info->total_pcm_frames = data_chunk_size / info->fmt.block_align;
     return true;
 }
-
+#pragma endregion encoder_core
 #pragma region encoder_submit
 #pragma region encoder_submit_push
+void MAC_API mac_encoder_reset_core(mac_encoder_t* enc) {
+    if (enc->ape_builder) {
+        misc_ape_builder_free(enc->ape_builder);
+        enc->ape_builder = NULL;
+    }
 
-// static void*
+}
 
 /* EOF sentinel used after the source signals no more data.
  * Returns `MAC_EOF` to caller and keeps the existing sink intact. */
-static bool mac_encoder_submit_finish(mac_encoder_t* enc, uint8_t** unused1, const uint8_t** blob, uint32_t* bytes, mac_error_t** err) {
+static bool mac_encoder_submit_done(mac_encoder_t* enc, uint8_t** unused1, const uint8_t** blob, uint32_t* bytes, mac_error_t** err) {
     (void)unused1;
     if (bytes) *bytes = enc->sink->len;
     if (blob) *blob = enc->sink->data;
@@ -334,13 +349,16 @@ static bool mac_encoder_submit_finish(mac_encoder_t* enc, uint8_t** unused1, con
  * Only this function appends to `enc->sink` and advances
  * `enc->frames`. */
 static bool mac_encoder_push_submit_blocks_working(mac_encoder_t* enc, uint8_t** pcm, const uint8_t** blob, uint32_t* bytes, mac_error_t** err) {
+    mac_return_val_if_true(!enc->state || E_ENCODER_STATE_PROCESS == enc->state, false);
     mac_return_error_if_fail(pcm && *bytes, err, MAC_ERROR_BAD_PARAMETER);
     uint32_t align = enc->cfg.pcm_format.block_align;
+    if (MAC_UNLIKELY(!align))
+        align = (uint32_t)enc->cfg.pcm_format.channels * sizeof(int16_t);
     uint32_t spb = enc->cfg.samples_per_block;
     mac_return_error_if_fail(align && spb, err, MAC_ERROR_INVALID_OPERATION);
     uint32_t available = *bytes / align;
     uint32_t blocks = available / spb;
-    mac_return_error_if_fail(blocks, err, MAC_NEED_MORE_DATA);
+    mac_return_error_if_true(!blocks, err, MAC_NEED_MORE_DATA);
     uint32_t sink_prev = enc->sink->len;
     uint8_t* curr = *pcm;
     uint32_t frame_bytes = spb * align;
@@ -365,23 +383,23 @@ static bool mac_encoder_push_submit_blocks_working(mac_encoder_t* enc, uint8_t**
  * location is `*pcm + (advancement by WORKING)`. */
 static bool mac_encoder_push_submit_blocks_prepare(mac_encoder_t* enc, uint8_t** pcm, const uint8_t** blob, uint32_t* bytes, mac_error_t** err)
 {
-    mac_return_error_if_fail(enc && pcm && *pcm && bytes && *bytes, err, MAC_ERROR_BAD_PARAMETER);
+    mac_return_val_if_true(enc->state, false);
+    mac_return_error_if_fail(pcm && *bytes, err, MAC_ERROR_BAD_PARAMETER);
     mac_return_error_if_true(12 > *bytes, err, MAC_NEED_MORE_DATA);
-
     mac_pcm_wave_info_t info = {0};
     if (MAC_UNLIKELY(!misc_encoder_try_parse_header(*pcm, *bytes, &info, err))) return false;
     if (MAC_UNLIKELY(!mac_encoder_init_from_wave(enc, &info, err))) return false;
-
     uint32_t produced = 0;
-    if (*bytes > info.data_offset) {
-        uint8_t* curr = *pcm + info.data_offset;
-        produced = *bytes - info.data_offset;
-        if (!mac_encoder_push_submit_blocks_working(enc, &curr, blob, &produced, err)) return false;
-        *pcm = curr;
-    }
-
-    enc->submit = mac_encoder_push_submit_blocks_working;
+    uint8_t* curr = *pcm + info.data_offset;
     enc->state = E_ENCODER_STATE_WORKING;
+    enc->handle.submit = mac_encoder_push_submit_blocks_working;
+    if (info.data_offset < *bytes) {
+        uint32_t available = *bytes - info.data_offset;
+        if (mac_encoder_push_submit_blocks_working(enc, &curr, blob, &available, NULL)) {
+            produced = available;
+        }   
+    }
+    *pcm = curr;
     *bytes = produced;
     return true;
 }
@@ -397,21 +415,16 @@ static bool mac_encoder_push_finish(mac_encoder_t* enc, const uint8_t* blob, uin
      * normal WORKING path; the remaining < 1 frame tail is then
      * emitted as a short final APE frame whose real sample count is
      * recorded in `nFinalFrameBlocks`. */
+    mac_return_val_if_true(E_ENCODER_STATE_PROCESS == enc->state, false);
     if (E_ENCODER_STATE_DONE != enc->state && blob && bytes && *bytes) {
-        mac_error_t* e = NULL;
         uint8_t* curr = (uint8_t*)blob;
         uint32_t available = *bytes;
-        if (E_ENCODER_STATE_WORKING != enc->state) {
+        if (!enc->state) {
             mac_pcm_wave_info_t info = {0};
-            if (MAC_UNLIKELY(!misc_encoder_try_parse_header(curr, available, &info, &e))) {
-                if (err) *err = e; else mac_error_free(e);
+            if (MAC_UNLIKELY(!misc_encoder_try_parse_header(curr, available, &info, err)))
                 return false;
-            }
-            if (MAC_UNLIKELY(!mac_encoder_init_from_wave(enc, &info, &e))) {
-                if (err) *err = e; else mac_error_free(e);
+            if (MAC_UNLIKELY(!mac_encoder_init_from_wave(enc, &info, err)))
                 return false;
-            }
-
             curr = (uint8_t*)blob + info.data_offset;
             available = *bytes - info.data_offset;
         }
@@ -425,8 +438,8 @@ static bool mac_encoder_push_finish(mac_encoder_t* enc, const uint8_t* blob, uin
         uint32_t remain = available;
         if (available >= spb * align) {
             uint8_t* prev = curr;
-            if (MAC_UNLIKELY(!mac_encoder_push_submit_blocks_working(enc, &curr, NULL, &available, &e))) {
-                if (err) *err = e; else mac_error_free(e);
+            enc->state = E_ENCODER_STATE_WORKING;
+            if (MAC_UNLIKELY(!mac_encoder_push_submit_blocks_working(enc, &curr, NULL, &available, err))) {
                 return false;
             }
             remain = misc_clampu(remain - (uint32_t)(curr - prev), 0, remain);
@@ -451,6 +464,7 @@ static bool mac_encoder_push_finish(mac_encoder_t* enc, const uint8_t* blob, uin
             mac_frame_stream_finish_word(&enc->ape_stream, fw);
             mac_return_error_if_fail(misc_ape_builder_append_raw(enc->ape_builder, fw, 4u), err, MAC_ERROR_INSUFFICIENT_MEMORY);
         }
+
     }
 
     if (!output) {
@@ -465,7 +479,7 @@ static bool mac_encoder_push_finish(mac_encoder_t* enc, const uint8_t* blob, uin
         else
             *bytes = enc->sink->len;
         enc->state = E_ENCODER_STATE_DONE;
-        enc->submit = mac_encoder_submit_finish;
+        enc->handle.submit = mac_encoder_submit_done;
         return true;
     }
 
@@ -489,10 +503,8 @@ static bool mac_encoder_push_finish(mac_encoder_t* enc, const uint8_t* blob, uin
     enc->ape_builder = NULL;
     rev = true;
 out:
-    enc->submit = mac_encoder_push_submit_blocks_prepare;
+    enc->handle.submit = mac_encoder_push_submit_blocks_prepare;
     enc->state = E_ENCODER_STATE_PREPARE;
-    if (rev)
-        enc->mode = E_ENCODER_API_MODE_NONE;
     enc->frames = 0;
     return rev;
 }
@@ -536,8 +548,8 @@ static bool mac_encoder_pull_submit_blocks_working(mac_encoder_t* enc, uint8_t**
     mac_return_error_if_true(read < 0, err, MAC_ERROR_OPERATION_FAILED);
     if (MAC_UNLIKELY(!read)) {
         enc->state = E_ENCODER_STATE_DONE;
-        enc->submit = mac_encoder_submit_finish;
-        return mac_encoder_submit_finish(enc, NULL, blob, bytes, err);
+        enc->handle.submit = mac_encoder_submit_done;
+        return mac_encoder_submit_done(enc, NULL, blob, bytes, err);
     }
     uint32_t available = (uint32_t)read + pull->prev;
     uint32_t produced = available;
@@ -587,7 +599,7 @@ static bool mac_encoder_pull_submit_blocks_prepare(mac_encoder_t* enc, uint8_t**
         pull->prev = misc_clampu(available - consumed, 0, available);
         if (pull->prev)
             memmove(pull->buff, curr, pull->prev);
-        enc->submit = mac_encoder_pull_submit_blocks_working;
+        enc->handle.submit = mac_encoder_pull_submit_blocks_working;
         *bytes = produced;
         mac_error_free(e);
         return true;
@@ -602,18 +614,18 @@ static bool mac_encoder_pull_submit_blocks_prepare(mac_encoder_t* enc, uint8_t**
 static bool mac_encoder_pull_finish(mac_encoder_t* enc, uint32_t* bytes, uint8_t** output, mac_error_t** err) {
     mac_return_val_if_fail(enc->pull, false);
     mac_error_t* e = NULL;
+    uint32_t expect = *bytes;
     while (E_ENCODER_STATE_DONE != enc->state) {
-        uint32_t expect = 0;
-        if (enc->submit(enc, NULL, NULL, &expect, &e))
+        if (enc->handle.submit(enc, NULL, NULL, &expect, &e))
             continue;
         if (e && MAC_NEED_MORE_DATA == e->code) {
             mac_error_free(e);
             e = NULL;
             continue;
         }
-        
+
         mac_error_propagate(err, e);
-        if (!enc->sink->len) 
+        if (!enc->sink->len)
             return false;
         break;
     }
@@ -632,7 +644,7 @@ static bool mac_encoder_pull_finish(mac_encoder_t* enc, uint32_t* bytes, uint8_t
         rev = mac_encoder_push_finish(enc, NULL, bytes, output, err);
     }
     if (rev && output && enc->pull) {
-        enc->submit = mac_encoder_pull_submit_blocks_prepare;
+        enc->handle.submit = mac_encoder_pull_submit_blocks_prepare;
         enc->state = E_ENCODER_STATE_PREPARE;
         enc->pull->prev = 0;
     }
@@ -658,6 +670,246 @@ static mac_encoder_pull_t* mac_encoder_pull_new(const mac_data_source_t* src, vo
 
 #pragma endregion // encoder_submit_pull
 #pragma endregion // encoder_submit
+#pragma region encoder_process
+
+static bool mac_encoder_append_raw_frame(misc_ape_builder_t* builder, mac_frame_stream_t* stream, const uint8_t* coded, uint32_t coded_bytes, mac_error_t** err)
+{
+    uint32_t pad = (4u - (coded_bytes & 3u)) & 3u;
+    uint64_t need = (uint64_t)coded_bytes + pad + 8u;
+    mac_return_error_if_true(need > UINT32_MAX, err, MAC_ERROR_TOO_MUCH_DATA);
+    uint8_t* pack_buf = mac_malloc((uint32_t)need);
+    mac_return_error_if_fail(pack_buf, err, MAC_ERROR_INSUFFICIENT_MEMORY);
+    memcpy(pack_buf, coded, coded_bytes);
+    memset(pack_buf + coded_bytes, 0, pad + 8u);
+    uint32_t leftover = stream->final_bytes;
+    uint32_t write_bytes = 0;
+    if (MAC_UNLIKELY(!mac_frame_stream_pack(stream, pack_buf, coded_bytes + pad, &write_bytes))) {
+        mac_free(pack_buf);
+        mac_set_error_and_return(err, MAC_ERROR_OPERATION_FAILED, false);
+    }
+    bool succ = write_bytes && misc_ape_builder_append_frame(builder, pack_buf, write_bytes);
+    mac_free(pack_buf);
+    if (MAC_UNLIKELY(!succ))
+        mac_set_error_and_return(err, MAC_ERROR_INSUFFICIENT_MEMORY, false);
+    if (leftover && MAC_UNLIKELY(!misc_ape_builder_adjust_last_seek(builder, leftover)))
+        mac_set_error_and_return(err, MAC_ERROR_OPERATION_FAILED, false);
+    return true;
+}
+
+static bool mac_encoder_process_emit_global_header(mac_encoder_t* enc, uint8_t* ape, uint32_t* written, mac_error_t** err)
+{
+    mac_return_error_if_fail(enc && ape && written, err, MAC_ERROR_BAD_PARAMETER);
+    mac_return_error_if_true(!enc->cfg.pcm_format.channels
+        || !enc->cfg.pcm_format.samples_per_sec
+        || !enc->cfg.pcm_format.block_align
+        || !enc->cfg.samples_per_block, err, MAC_ERROR_INVALID_OPERATION);
+    memcpy(ape, "APEF", 4);
+    misc_wave_wr_u32_le(ape + 4, enc->cfg.pcm_format.channels);
+    misc_wave_wr_u32_le(ape + 8, enc->cfg.pcm_format.samples_per_sec);
+    misc_wave_wr_u32_le(ape + 12, enc->cfg.pcm_format.block_align);
+    misc_wave_wr_u32_le(ape + 16, enc->cfg.samples_per_block);
+    *written = 20u;
+    return true;
+}
+
+static bool mac_encoder_process_emit_frame(mac_encoder_t* enc, const uint8_t* pcm, uint32_t samples, uint8_t* ape, uint32_t* written, mac_error_t** err)
+{
+    mac_return_error_if_fail(enc && pcm && ape && written && samples, err, MAC_ERROR_BAD_PARAMETER);
+    uint8_t* frame = NULL;
+    uint32_t frame_bytes = 0;
+    uint16_t level = enc->compression_level ? enc->compression_level : MAC_ENCODE_DEFAULT_LEVEL;
+    if (MAC_UNLIKELY(!mac_frame_encode((const int16_t*)pcm, samples, enc->cfg.pcm_format.channels, level, &frame, &frame_bytes))) {
+        mac_set_error_and_return(err, MAC_ERROR_ENCODER_FRAME, false);
+    }
+    misc_wave_wr_u32_le(ape + 0, frame_bytes);
+    misc_wave_wr_u32_le(ape + 4, samples);
+    memcpy(ape + 8, frame, frame_bytes);
+    *written = frame_bytes + 8u;
+    mac_free(frame);
+    return true;
+}
+
+/* ===== process 推模式：WORKING 段 =====
+ * 前置：state == PROCESS 且 *ape/out_size 有效。 */
+static bool mac_encoder_push_process_frames_working(mac_encoder_t* enc, uint8_t** pcm, uint8_t** ape, uint32_t* bytes, mac_error_t** err)
+{
+    uint8_t* curr = *pcm;
+    uint32_t available = *bytes;
+    uint8_t* out = *ape;
+    uint32_t produced = 0;
+    uint32_t align = enc->cfg.pcm_format.block_align;
+    uint32_t spb = enc->cfg.samples_per_block;
+    if (available < align) {
+        *pcm = curr;
+        *bytes = 0;
+        mac_set_error_and_return(err, MAC_NEED_MORE_DATA, false);
+    }
+    while (available >= align) {
+        uint32_t samples = available / align;
+        if (samples > spb)
+            samples = spb;
+        uint32_t frame_bytes = 0;
+        if (MAC_UNLIKELY(!mac_encoder_process_emit_frame(enc, curr, samples, out + produced, &frame_bytes, err)))
+            return false;
+        curr += samples * align;
+        available -= samples * align;
+        produced += frame_bytes;
+        enc->frames += samples;
+    }
+    *pcm = curr;
+    *bytes = produced;
+    return true;
+}
+
+/* ===== process 推模式：PREPARE 段 =====
+ * 首次调用：识别格式（自动解析 WAV 头 或 跳过 APEF 头；已 config 则直接 working）。
+ * 成功后 state → PROCESS，handle.process → push working。 */
+static bool mac_encoder_push_process_frames_prepare(mac_encoder_t* enc, uint8_t** pcm, uint8_t** ape, uint32_t* bytes, mac_error_t** err)
+{
+    mac_return_val_if_true(enc->state, false);
+    mac_return_error_if_fail(pcm && *pcm && ape && *ape && bytes && *bytes, err, MAC_ERROR_BAD_PARAMETER);
+
+    uint8_t* curr = *pcm;
+    uint32_t available = *bytes;
+    if (E_ENCODER_STATE_PREPARE == enc->state) {
+        mac_pcm_wave_info_t info = {0};
+        if (MAC_UNLIKELY(!misc_encoder_try_parse_header(curr, available, &info, err)))
+            return false;
+        if (MAC_UNLIKELY(!mac_encoder_init_from_wave(enc, &info, err)))
+            return false;
+        curr += info.data_offset;
+        available -= info.data_offset;
+    }
+    else if (E_ENCODER_STATE_WORKING != enc->state)
+        mac_set_error_and_return(err, MAC_ERROR_INVALID_OPERATION, false);
+
+    uint8_t* out = *ape;
+    uint32_t header_bytes = 0;
+    if (MAC_UNLIKELY(!mac_encoder_process_emit_global_header(enc, out, &header_bytes, err)))
+        return false;
+    *bytes = header_bytes;
+    *pcm = curr;
+    *ape = out + header_bytes;
+    enc->handle.process = mac_encoder_push_process_frames_working;
+    enc->state = E_ENCODER_STATE_PROCESS;
+    return true;
+}
+
+/* ===== process 推挽：WORKING 段 =====
+ * 入参仅作为返回输出字节数的容器；PCM 从 dec->pull->src 读取，
+ * 任意不足 1 帧的余尾保留在 pull->buff[0..prev) 中。 */
+static bool mac_encoder_pull_process_frames_working(mac_encoder_t* enc, uint8_t** unused, uint8_t** ape, uint32_t* bytes, mac_error_t** err)
+{
+    (void)unused;
+    mac_encoder_pull_t* pull = enc->pull;
+    mac_return_error_if_fail(pull && ape && *ape && bytes, err, MAC_ERROR_OPERATION_FAILED);
+
+    uint8_t* out = *ape;
+    uint32_t produced = 0;
+    uint32_t align = enc->cfg.pcm_format.block_align;
+    uint32_t spb = enc->cfg.samples_per_block;
+    uint32_t expect = misc_maxu(DEF_ENCODE_BUFF_SIZE, spb * align);
+    while (true) {
+        if (!pull->prev) {
+            uint8_t* nb = mac_encoder_pull_ensure_capacity(pull, expect, err);
+            if (MAC_UNLIKELY(!nb)) return false;
+            int64_t read = pull->src.read(nb, expect, pull->usd);
+            mac_return_error_if_true(read < 0, err, MAC_ERROR_OPERATION_FAILED);
+            if (MAC_UNLIKELY(!read))
+                break;
+            pull->prev = (uint32_t)read;
+        }
+        uint8_t* curr = pull->buff;
+        uint32_t available = pull->prev;
+        if (available < align)
+            break;
+        while (available >= align) {
+            uint32_t samples = available / align;
+            if (samples > spb)
+                samples = spb;
+            uint32_t frame_bytes = 0;
+            if (MAC_UNLIKELY(!mac_encoder_process_emit_frame(enc, curr, samples, out + produced, &frame_bytes, err)))
+                return false;
+            curr += samples * align;
+            available -= samples * align;
+            produced += frame_bytes;
+            enc->frames += samples;
+        }
+        if (available)
+            memmove(pull->buff, curr, available);
+        pull->prev = available;
+        break;
+    }
+    *ape = out;
+    *bytes = produced;
+    return true;
+}
+
+/* ===== process 推挽：PREPARE 段 =====
+ * 忽略 *pcm；从 dec->pull->src 读取并解析 WAV 头（已 config 则跳过）。
+ * 成功后 state → PROCESS，handle.process → pull working。 */
+static bool mac_encoder_pull_process_frames_prepare(mac_encoder_t* enc, uint8_t** unused, uint8_t** ape, uint32_t* bytes, mac_error_t** err)
+{
+    (void)unused;
+    mac_encoder_pull_t* pull = enc->pull;
+    mac_return_error_if_fail(pull && ape && *ape && bytes, err, MAC_ERROR_OPERATION_FAILED);
+    if (E_ENCODER_STATE_PREPARE == enc->state) {
+        uint32_t expect = misc_maxu(DEF_ENCODE_BUFF_SIZE, *bytes);
+        uint8_t* buff = mac_encoder_pull_ensure_capacity(pull, expect, err);
+        if (MAC_UNLIKELY(!buff)) return false;
+        mac_error_t* e = NULL;
+        for (;;) {
+            int64_t read = pull->src.read(buff + pull->prev, expect, pull->usd);
+            mac_return_error_if_true(read < 0, err, MAC_ERROR_OPERATION_FAILED);
+            if (!read)
+                break;
+            pull->prev += (uint32_t)read;
+            mac_pcm_wave_info_t info = {0};
+            if (misc_encoder_try_parse_header(buff, pull->prev, &info, &e)) {
+                if (MAC_UNLIKELY(!mac_encoder_init_from_wave(enc, &info, err))) {
+                    pull->prev = 0;
+                    mac_error_free(e);
+                    return false;
+                }
+                uint32_t used = info.data_offset;
+                if (used < pull->prev) {
+                    memmove(buff, buff + used, pull->prev - used);
+                    pull->prev -= used;
+                }
+                else
+                    pull->prev = 0;
+                mac_error_free(e);
+                break;
+            }
+            if (!e || e->code != MAC_NEED_MORE_DATA) {
+                if (e) mac_error_propagate(err, e);
+                else mac_set_error(err, MAC_ERROR_OPERATION_FAILED);
+                return false;
+            }
+            mac_error_free(e);
+            e = NULL;
+            buff = mac_encoder_pull_ensure_capacity(pull, pull->prev + expect, err);
+            if (MAC_UNLIKELY(!buff)) return false;
+        }
+    }
+    else if (E_ENCODER_STATE_WORKING != enc->state)
+        mac_set_error_and_return(err, MAC_ERROR_INVALID_OPERATION, false);
+
+    uint8_t* out = *ape;
+    uint32_t header_bytes = 0;
+    if (MAC_UNLIKELY(!mac_encoder_process_emit_global_header(enc, out, &header_bytes, err)))
+        return false;
+    uint8_t* frame_out = out + header_bytes;
+    uint32_t produced = 0;
+    if (MAC_UNLIKELY(!mac_encoder_pull_process_frames_working(enc, NULL, &frame_out, &produced, err)))
+        return false;
+    enc->handle.process = mac_encoder_pull_process_frames_working;
+    enc->state = E_ENCODER_STATE_PROCESS;
+    *ape = out;
+    *bytes = header_bytes + produced;
+    return true;
+}
+#pragma endregion // encoder_process
 static bool mac_encoder_init_config(mac_encoder_t* enc, const mac_wavefmt_t* fmt, mac_error_t** err)
 {
     mac_return_error_if_fail(enc && fmt, err, MAC_ERROR_BAD_PARAMETER);
@@ -725,9 +977,9 @@ static mac_encoder_t* mac_encoder_init_push(mac_encoder_t* enc, const mac_encode
     mac_return_val_if_fail(enc, NULL);
     if (MAC_LIKELY(mac_encoder_init_core(enc, cfg, err))) {
         if (cfg)
-            enc->submit = mac_encoder_push_submit_blocks_working;
+            enc->handle.submit = mac_encoder_push_submit_blocks_working;
         else
-            enc->submit = mac_encoder_push_submit_blocks_prepare;
+            enc->handle.submit = mac_encoder_push_submit_blocks_prepare;
         return enc;
     }
     mac_free(enc);
@@ -742,9 +994,9 @@ static mac_encoder_t* mac_encoder_init_pull(mac_encoder_t* enc, const mac_encode
     }
     if (MAC_LIKELY(mac_encoder_init_core(enc, cfg, err))) {
         if (cfg)
-            enc->submit = mac_encoder_pull_submit_blocks_working;
+            enc->handle.submit = mac_encoder_pull_submit_blocks_working;
         else
-            enc->submit = mac_encoder_pull_submit_blocks_prepare;
+            enc->handle.submit = mac_encoder_pull_submit_blocks_prepare;
         enc->pull = mac_encoder_pull_new(src, usd);
         return enc;
     }
@@ -834,8 +1086,7 @@ bool MAC_API mac_encoder_get_args(mac_encoder_t* enc, uint32_t* storage_block_al
 bool MAC_API mac_encoder_get_format(mac_encoder_t* enc, mac_wavefmt_t* wfe, mac_error_t** err)
 {
     mac_return_error_if_fail(enc && wfe, err, MAC_ERROR_BAD_PARAMETER);
-    if (!enc->cfg.pcm_format.channels || !enc->cfg.pcm_format.samples_per_sec
-        || !enc->cfg.pcm_format.block_align) {
+    if (!enc->cfg.pcm_format.channels || !enc->cfg.pcm_format.samples_per_sec || !enc->cfg.pcm_format.block_align) {
         mac_set_error_and_return(err, MAC_ERROR_INVALID_OPERATION, false);
     }
     memcpy(wfe, &enc->cfg.pcm_format, sizeof(mac_wavefmt_t));
@@ -861,111 +1112,9 @@ bool MAC_API mac_encoder_get_format(mac_encoder_t* enc, mac_wavefmt_t* wfe, mac_
 bool MAC_API mac_encoder_submit_frames(mac_encoder_t* enc, uint8_t** pcm, const uint8_t** blob, uint32_t* bytes, mac_error_t** err)
 {
     mac_return_error_if_fail(enc && bytes, err, MAC_ERROR_BAD_PARAMETER);
-    mac_return_error_if_true(E_ENCODER_API_MODE_PROCESS == enc->mode, err, MAC_ERROR_INVALID_OPERATION);
-    if (E_ENCODER_API_MODE_NONE == enc->mode)
-        enc->mode = E_ENCODER_API_MODE_BATCH;
-    return enc->submit(enc, pcm, blob, bytes, err);
-}
+    mac_return_error_if_true(E_ENCODER_STATE_PROCESS == enc->state, err, MAC_ERROR_INVALID_OPERATION);
 
-static bool mac_encoder_process_emit_global_header(mac_encoder_t* enc, uint8_t* ape, uint32_t* written, mac_error_t** err)
-{
-    mac_return_error_if_fail(enc && ape && written, err, MAC_ERROR_BAD_PARAMETER);
-    mac_return_error_if_true(!enc->cfg.pcm_format.channels
-        || !enc->cfg.pcm_format.samples_per_sec
-        || !enc->cfg.pcm_format.block_align
-        || !enc->cfg.samples_per_block, err, MAC_ERROR_INVALID_OPERATION);
-    memcpy(ape, "APEF", 4);
-    misc_wave_wr_u32_le(ape + 4, enc->cfg.pcm_format.channels);
-    misc_wave_wr_u32_le(ape + 8, enc->cfg.pcm_format.samples_per_sec);
-    misc_wave_wr_u32_le(ape + 12, enc->cfg.pcm_format.block_align);
-    misc_wave_wr_u32_le(ape + 16, enc->cfg.samples_per_block);
-    *written = 20u;
-    return true;
-}
-
-static bool mac_encoder_process_emit_frame(mac_encoder_t* enc, const uint8_t* pcm, uint32_t samples, uint8_t* ape, uint32_t* written, mac_error_t** err)
-{
-    mac_return_error_if_fail(enc && pcm && ape && written && samples, err, MAC_ERROR_BAD_PARAMETER);
-    uint8_t* frame = NULL;
-    uint32_t frame_bytes = 0;
-    uint16_t level = enc->compression_level ? enc->compression_level : MAC_ENCODE_DEFAULT_LEVEL;
-    if (MAC_UNLIKELY(!mac_frame_encode((const int16_t*)pcm, samples, enc->cfg.pcm_format.channels, level, &frame, &frame_bytes))) {
-        mac_set_error_and_return(err, MAC_ERROR_ENCODER_FRAME, false);
-    }
-    misc_wave_wr_u32_le(ape + 0, frame_bytes);
-    misc_wave_wr_u32_le(ape + 4, samples);
-    memcpy(ape + 8, frame, frame_bytes);
-    *written = frame_bytes + 8u;
-    mac_free(frame);
-    return true;
-}
-
-bool MAC_API mac_encoder_process_frames(mac_encoder_t* enc, uint8_t** pcm, uint8_t** ape, uint32_t* bytes, mac_error_t** err)
-{
-    mac_return_error_if_fail(enc && pcm && *pcm && ape && *ape && bytes && *bytes, err, MAC_ERROR_BAD_PARAMETER);
-    mac_return_error_if_true(enc->pull, err, MAC_ERROR_INVALID_OPERATION);
-    mac_return_error_if_true(E_ENCODER_API_MODE_BATCH == enc->mode, err, MAC_ERROR_INVALID_OPERATION);
-    if (E_ENCODER_API_MODE_NONE == enc->mode)
-        enc->mode = E_ENCODER_API_MODE_PROCESS;
-
-    uint8_t* curr = *pcm;
-    uint32_t available = *bytes;
-    uint8_t* out = *ape;
-    uint32_t produced = 0;
-
-    if (E_ENCODER_STATE_PREPARE == enc->state) {
-        mac_pcm_wave_info_t info = {0};
-        if (MAC_UNLIKELY(!misc_encoder_try_parse_header(curr, available, &info, err)))
-            return false;
-        if (MAC_UNLIKELY(!mac_encoder_init_from_wave(enc, &info, err)))
-            return false;
-        curr += info.data_offset;
-        available -= info.data_offset;
-        if (MAC_UNLIKELY(!mac_encoder_process_emit_global_header(enc, out + produced, &produced, err)))
-            return false;
-        enc->submit = mac_encoder_submit_finish;
-        enc->state = E_ENCODER_STATE_PROCESS;
-    }
-    else if (E_ENCODER_STATE_WORKING == enc->state) {
-        uint32_t header_bytes = 0;
-        if (MAC_UNLIKELY(!mac_encoder_process_emit_global_header(enc, out + produced, &header_bytes, err)))
-            return false;
-        produced += header_bytes;
-        enc->submit = mac_encoder_submit_finish;
-        enc->state = E_ENCODER_STATE_PROCESS;
-    }
-    else if (E_ENCODER_STATE_PROCESS != enc->state) {
-        mac_set_error_and_return(err, MAC_ERROR_INVALID_OPERATION, false);
-    }
-
-    uint32_t align = enc->cfg.pcm_format.block_align;
-    uint32_t spb = enc->cfg.samples_per_block;
-    mac_return_error_if_true(!align || !spb, err, MAC_ERROR_INVALID_OPERATION);
-    if (available < align) {
-        if (produced) {
-            *pcm = curr;
-            *bytes = produced;
-            return true;
-        }
-        mac_set_error_and_return(err, MAC_NEED_MORE_DATA, false);
-    }
-
-    while (available >= align) {
-        uint32_t samples = available / align;
-        if (samples > spb)
-            samples = spb;
-        uint32_t frame_bytes = 0;
-        if (MAC_UNLIKELY(!mac_encoder_process_emit_frame(enc, curr, samples, out + produced, &frame_bytes, err)))
-            return false;
-        curr += samples * align;
-        available -= samples * align;
-        produced += frame_bytes;
-        enc->frames += samples;
-    }
-
-    *pcm = curr;
-    *bytes = produced;
-    return true;
+    return enc->handle.submit(enc, pcm, blob, bytes, err);
 }
 
 //
@@ -977,39 +1126,118 @@ bool MAC_API mac_encoder_process_frames(mac_encoder_t* enc, uint8_t** pcm, uint8
 //  推挽
 //  循环调用用户的 read 直到 EOF，再走 push_finish 取出产物
 //  blob / *bytes 被忽略
-bool MAC_API mac_encoder_finish(mac_encoder_t* enc, const uint8_t* blob, uint32_t* bytes, uint8_t** output, mac_error_t** err)
+bool MAC_API mac_encoder_submit_finish(mac_encoder_t* enc, const uint8_t* blob, uint32_t* bytes, uint8_t** output, mac_error_t** err)
 {
     mac_return_error_if_fail(enc && bytes, err, MAC_ERROR_BAD_PARAMETER);
-    mac_return_error_if_true(E_ENCODER_API_MODE_PROCESS == enc->mode, err, MAC_ERROR_INVALID_OPERATION);
-    // if (E_ENCODER_API_MODE_NONE == enc->mode)
-    //     enc->mode = E_ENCODER_API_MODE_BATCH;
-    if (enc->pull) 
+    mac_return_error_if_true(E_ENCODER_STATE_PROCESS == enc->state, err, MAC_ERROR_INVALID_OPERATION);
+    if (enc->pull)
         return mac_encoder_pull_finish(enc, bytes, output, err);
     return mac_encoder_push_finish(enc, blob, bytes, output, err);
 }
 
-void MAC_API mac_encoder_reset_cache(mac_encoder_t* enc) {
-    if (MAC_UNLIKELY(!enc)) return;
-    mac_free(c_byte_array_steal(enc->sink, NULL));
-    if (enc->pull) {
-        enc->pull->prev = 0;
+/* ===== process 模式：公开入口 =====
+ * 仅做参数/状态检查后按模式分派：
+ *   - PREPARE/WORKING → push/pull prepare（解析容器头，成功后挂上对应 working）；
+ *   - PROCESS → enc->handle.process 直通；
+ *   - 其他状态（DONE）→ INVALID_OPERATION（submit/finish 与 process 互斥）。 */
+bool MAC_API mac_encoder_process_frames(mac_encoder_t* enc, uint8_t** pcm, uint8_t** ape, uint32_t* bytes, mac_error_t** err)
+{
+    mac_return_error_if_fail(enc && pcm && *pcm && ape && *ape && bytes && *bytes, err, MAC_ERROR_BAD_PARAMETER);
+    mac_return_error_if_true(enc->state && E_ENCODER_STATE_PROCESS != enc->state, err, MAC_ERROR_INVALID_OPERATION);
+
+    if (MAC_UNLIKELY(!enc->state)) {
+        if (enc->pull)
+            return mac_encoder_pull_process_frames_prepare(enc, pcm, ape, bytes, err);
+        return mac_encoder_push_process_frames_prepare(enc, pcm, ape, bytes, err);
     }
-    if (enc->ape_builder) {
-        misc_ape_builder_free(enc->ape_builder);
-        enc->ape_builder = NULL;
-    }
-    mac_frame_stream_init(&enc->ape_stream);
-    enc->frames = 0;
+    mac_return_error_if_true(E_ENCODER_STATE_PROCESS != enc->state, err, MAC_ERROR_INVALID_OPERATION);
+    return enc->handle.process(enc, pcm, ape, bytes, err);
 }
 
-void MAC_API mac_encoder_reset_all(mac_encoder_t* enc) {
-    if (MAC_UNLIKELY(!enc)) return;
-    mac_encoder_reset_cache(enc);
+bool MAC_API mac_encoder_process_finish(mac_encoder_t* enc, const uint8_t* process, uint32_t* bytes, uint8_t** output, mac_error_t** err)
+{
+    mac_return_error_if_fail(enc && process && bytes && output, err, MAC_ERROR_BAD_PARAMETER);
+    mac_return_error_if_true(E_ENCODER_STATE_PROCESS != enc->state, err, MAC_ERROR_INVALID_OPERATION);
+    mac_return_error_if_true(*bytes < 20u || memcmp(process, "APEF", 4), err, MAC_ERROR_INVALID_INPUT_FILE);
+
+    uint32_t channels = misc_wave_rd_u32_le(process + 4);
+    uint32_t sample_rate = misc_wave_rd_u32_le(process + 8);
+    uint32_t block_align = misc_wave_rd_u32_le(process + 12);
+    uint32_t blocks_per_frame = misc_wave_rd_u32_le(process + 16);
+    mac_return_error_if_fail(channels && sample_rate && blocks_per_frame && channels < UINT16_MAX, err, MAC_ERROR_INVALID_INPUT_FILE);
+    mac_return_error_if_true(block_align != channels * sizeof(int16_t), err, MAC_ERROR_INVALID_INPUT_FILE);
+    mac_return_error_if_true(channels != enc->cfg.pcm_format.channels || sample_rate != enc->cfg.pcm_format.samples_per_sec || block_align != enc->cfg.pcm_format.block_align || blocks_per_frame != enc->cfg.samples_per_block, err, MAC_ERROR_INVALID_INPUT_FILE);
+
+    const uint8_t* curr = process + 20u;
+    uint32_t remain = *bytes - 20u;
+    uint32_t frame_count = 0;
+    uint32_t previous_blocks = 0;
+    uint32_t final_blocks = 0;
+    uint64_t total_blocks = 0;
+    while (remain) {
+        mac_return_error_if_true(remain < 8u, err, MAC_ERROR_INVALID_INPUT_FILE);
+        uint32_t frame_bytes = misc_wave_rd_u32_le(curr);
+        uint32_t frame_blocks = misc_wave_rd_u32_le(curr + 4);
+        mac_return_error_if_fail(frame_bytes && frame_blocks && frame_blocks <= blocks_per_frame && frame_bytes <= remain - 8u, err, MAC_ERROR_INVALID_INPUT_FILE);
+        mac_return_error_if_true(frame_count && previous_blocks != blocks_per_frame, err, MAC_ERROR_INVALID_INPUT_FILE);
+        previous_blocks = frame_blocks;
+        final_blocks = frame_blocks;
+        total_blocks += frame_blocks;
+        frame_count++;
+        curr += 8u + frame_bytes;
+        remain -= 8u + frame_bytes;
+    }
+    mac_return_error_if_true(!frame_count, err, MAC_ERROR_NO_DATA);
+    if (enc->cfg.total_pcm_frames) {
+        mac_return_error_if_true(total_blocks != enc->cfg.total_pcm_frames, err, MAC_ERROR_INVALID_INPUT_FILE);
+    }
+
+    misc_ape_builder_args_t args = {
+        .level = enc->compression_level ? enc->compression_level : E_APE_BUILDER_LEVEL_2,
+        .bits_per_sample = enc->cfg.pcm_format.bits_per_sample,
+        .channels = (uint16_t)channels,
+        .sample_rate = sample_rate,
+        .blocks_per_frame = blocks_per_frame
+    };
+    misc_ape_builder_t* builder = misc_ape_builder_new(&args);
+    mac_return_error_if_fail(builder, err, MAC_ERROR_INSUFFICIENT_MEMORY);
+    mac_frame_stream_t stream;
+    mac_frame_stream_init(&stream);
+
+    curr = process + 20u;
+    remain = *bytes - 20u;
+    bool rev = false;
+    while (remain) {
+        uint32_t frame_bytes = misc_wave_rd_u32_le(curr);
+        if (MAC_UNLIKELY(!mac_encoder_append_raw_frame(builder, &stream, curr + 8u, frame_bytes, err)))
+            goto out;
+        curr += 8u + frame_bytes;
+        remain -= 8u + frame_bytes;
+    }
+    uint8_t finish_word[4];
+    mac_frame_stream_finish_word(&stream, finish_word);
+    if (MAC_UNLIKELY(!misc_ape_builder_append_raw(builder, finish_word, sizeof(finish_word))))
+        goto out;
+    misc_ape_builder_set_final_frame_blocks(builder, final_blocks);
+    if (MAC_UNLIKELY(!misc_ape_builder_finalize(builder, NULL, 0, NULL, 0) || !misc_ape_builder_take(builder, output, bytes))) {
+        mac_set_error(err, MAC_ERROR_INSUFFICIENT_MEMORY);
+        goto out;
+    }
+    rev = true;
+out:
+    misc_ape_builder_free(builder);
+    mac_encoder_reset_core(enc);
     memset(&enc->cfg, 0, sizeof(mac_encoder_config_t));
     enc->state = E_ENCODER_STATE_PREPARE;
-    enc->mode = E_ENCODER_API_MODE_NONE;
+    return rev;
+}
+
+void MAC_API mac_encoder_reset(mac_encoder_t* enc) {
+    if (MAC_UNLIKELY(!enc)) return;
+    mac_free(c_byte_array_steal(enc->sink, NULL));
+    mac_encoder_reset_core(enc);
+    memset(&enc->cfg, 0, sizeof(mac_encoder_config_t));
+    enc->state = E_ENCODER_STATE_PREPARE;
 }
 
 #pragma endregion // encoder
-
-#endif // MAC_TEST_APE
