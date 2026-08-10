@@ -257,3 +257,7 @@ CompressFileW2                                            [MACLib.cpp:438]
 | 预测器 | `Source/MACLib/NewPredictor.{h,cpp}` |
 | NN 滤波器(多平台 SIMD) | `Source/MACLib/NNFilter.{h,cpp}` |
 | 比特流写入 | `Source/MACLib/BitArray.{h,cpp}` |
+
+
+
+我给播放器 @cmac\tools\player.c 添加了 ape 解码后端，其中 process 模式的在播放时会出现卡顿或抖动，这种现象在 seek 之后变得更严重，感觉是解码出来的数据有空隙或重叠。其它模式的后端是正常的但是那些都是先解码整个文件，使用时有明显卡顿。请修复 @cmac\tools\comm\miniaudio.ape.process.c 中的卡顿问题，然后写一个文档描述错误原因以及和其它后端例如 opus 的对比：现在 ape 解码后端 fu_custom_decoder_ape_t 明显比其它后端更复杂，多了很多成员。如何精简这些成员？是不是现在库的设计还有不足的地方？

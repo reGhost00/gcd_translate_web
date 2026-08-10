@@ -936,11 +936,7 @@ static bool mac_decoder_pull_finish(mac_decoder_t* dec, uint32_t* bytes, uint8_t
  * 真实 .ape 走 ape_working（seek table 直通）；APEF 走 8 字节帧头循环。 */
 static bool mac_decoder_push_process_frames_working(mac_decoder_t* dec, uint8_t** ape, uint32_t in_size, uint8_t* pcm, uint32_t* out_size, mac_error_t** err)
 {
-    if (!pcm) {
-        if (out_size) *out_size = 0;
-        return true;
-    }
-    mac_return_error_if_fail(out_size, err, MAC_ERROR_BAD_PARAMETER);
+    mac_return_error_if_fail(pcm && out_size, err, MAC_ERROR_BAD_PARAMETER);
 
     uint8_t* curr = *ape;
     uint32_t available = in_size;
@@ -949,15 +945,15 @@ static bool mac_decoder_push_process_frames_working(mac_decoder_t* dec, uint8_t*
     if (dec->ape_info.seek_table) {
         /* ===== 真实 .ape：按 seek table 流式解码 ===== */
 #endif
-        uint8_t* out = pcm;
-        // uint32_t capacity = *out_size;
-        if (MAC_UNLIKELY(!mac_decoder_ape_working(dec, curr, &available, out, &produced, err))) {
-            /* NEED_MORE_SPACE：*produced = 所需最小容量（输入未动） */
-            *out_size = produced;
-            return false;
-        }
-        if (!produced && dec->ape_frame_idx < dec->ape_info.total_frames)
-            mac_set_error_and_return(err, MAC_NEED_MORE_DATA, false);
+    uint8_t* out = pcm;
+    // uint32_t capacity = *out_size;
+    if (MAC_UNLIKELY(!mac_decoder_ape_working(dec, curr, &available, out, &produced, err))) {
+        /* NEED_MORE_SPACE：*produced = 所需最小容量（输入未动） */
+        *out_size = produced;
+        return false;
+    }
+    if (!produced && dec->ape_frame_idx < dec->ape_info.total_frames)
+        mac_set_error_and_return(err, MAC_NEED_MORE_DATA, false);
 #ifdef _with_apef
     }
     else {
@@ -1046,10 +1042,6 @@ static bool mac_decoder_pull_process_frames_working(mac_decoder_t* dec, uint8_t*
 {
     (void)ape;
     (void)in_size;
-    // if (!pcm) {
-    //     if (out_size) *out_size = 0;
-    //     return true;
-    // }
     mac_return_error_if_fail(pcm && out_size, err, MAC_ERROR_BAD_PARAMETER);
     mac_decoder_pull_t* pull = dec->pull;
     mac_return_error_if_fail(pull, err, MAC_ERROR_OPERATION_FAILED);
@@ -1061,63 +1053,63 @@ static bool mac_decoder_pull_process_frames_working(mac_decoder_t* dec, uint8_t*
     if (dec->ape_info.seek_table) {
         /* ===== 真实 .ape：窗口 = pull->buff，读块 → ape_working 直通 ===== */
 #endif
-        uint32_t spb = dec->wave.samples_per_block;
-        uint32_t expect = misc_maxu(DEF_DECODE_BUFF_SIZE, spb * align);
-        while (true) {
-            if (dec->ape_frame_idx >= dec->ape_info.total_frames)
-                break; /* 所有帧已解码 */
-            if (!pull->prev) {
-                uint8_t* nb = mac_decoder_pull_ensure_capacity(pull, expect, err);
-                if (MAC_UNLIKELY(!nb)) return false;
-                int64_t read = pull->src.read(nb, expect, pull->usd);
-                mac_return_error_if_true(read < 0, err, MAC_ERROR_OPERATION_FAILED);
-                if (MAC_UNLIKELY(!read))
-                    break; /* 干净 EOF */
-                pull->prev = (uint32_t)read;
-            }
-            uint32_t win = pull->prev;
-            uint32_t p2 = capacity - produced;
-            uint8_t* out = pcm + produced;
-            mac_error_t* e = NULL;
-            if (MAC_LIKELY(mac_decoder_ape_working(dec, pull->buff, &win, out, &p2, &e))) {
-                produced += p2;
-                uint32_t consumed = pull->prev - win;
-                if (consumed) {
-                    dec->ape_file_pos += consumed;
-                    if (win) memmove(pull->buff, pull->buff + consumed, win);
-                    pull->prev = win;
-                }
-                if (dec->ape_frame_idx >= dec->ape_info.total_frames)
-                    break;
-                if (p2)
-                    continue; /* 有产出：继续解下一帧 */
-                /* 无产出：窗口不够下一帧（off 超出窗口），补读 */
-            }
-            else {
-                if (MAC_UNLIKELY(!e))
-                    mac_set_error_and_return(err, MAC_ERROR_OPERATION_FAILED, false);
-                if (MAC_UNLIKELY(MAC_NEED_MORE_DATA != e->code)) {
-                    if (produced > 0) {
-                        /* 已产部分帧：停止本轮，返回 true（输入只推进到未解码帧起点）；
-                         * 下一轮以 produced==0 触发 NEED_MORE_SPACE 再扩容。 */
-                        mac_error_free(e);
-                        break;
-                    }
-                    mac_error_propagate(err, e);
-                    *out_size = produced + p2;
-                    return false;
-                }
-                mac_error_free(e);
-            }
-            /* 补读：追加到窗口尾部 */
-            uint8_t* nb = mac_decoder_pull_ensure_capacity(pull, pull->prev + expect, err);
+    uint32_t spb = dec->wave.samples_per_block;
+    uint32_t expect = misc_maxu(DEF_DECODE_BUFF_SIZE, spb * align);
+    while (true) {
+        if (dec->ape_frame_idx >= dec->ape_info.total_frames)
+            break; /* 所有帧已解码 */
+        if (!pull->prev) {
+            uint8_t* nb = mac_decoder_pull_ensure_capacity(pull, expect, err);
             if (MAC_UNLIKELY(!nb)) return false;
-            int64_t read = pull->src.read(nb + pull->prev, expect, pull->usd);
+            int64_t read = pull->src.read(nb, expect, pull->usd);
             mac_return_error_if_true(read < 0, err, MAC_ERROR_OPERATION_FAILED);
             if (MAC_UNLIKELY(!read))
-                break; /* EOF：剩余半帧/尾帧丢弃（与 pull submit 同语义） */
-            pull->prev += (uint32_t)read;
+                break; /* 干净 EOF */
+            pull->prev = (uint32_t)read;
         }
+        uint32_t win = pull->prev;
+        uint32_t p2 = capacity - produced;
+        uint8_t* out = pcm + produced;
+        mac_error_t* e = NULL;
+        if (MAC_LIKELY(mac_decoder_ape_working(dec, pull->buff, &win, out, &p2, &e))) {
+            produced += p2;
+            uint32_t consumed = pull->prev - win;
+            if (consumed) {
+                dec->ape_file_pos += consumed;
+                if (win) memmove(pull->buff, pull->buff + consumed, win);
+                pull->prev = win;
+            }
+            if (dec->ape_frame_idx >= dec->ape_info.total_frames)
+                break;
+            if (p2)
+                continue; /* 有产出：继续解下一帧 */
+            /* 无产出：窗口不够下一帧（off 超出窗口），补读 */
+        }
+        else {
+            if (MAC_UNLIKELY(!e))
+                mac_set_error_and_return(err, MAC_ERROR_OPERATION_FAILED, false);
+            if (MAC_UNLIKELY(MAC_NEED_MORE_DATA != e->code)) {
+                if (produced > 0) {
+                    /* 已产部分帧：停止本轮，返回 true（输入只推进到未解码帧起点）；
+                        * 下一轮以 produced==0 触发 NEED_MORE_SPACE 再扩容。 */
+                    mac_error_free(e);
+                    break;
+                }
+                mac_error_propagate(err, e);
+                *out_size = produced + p2;
+                return false;
+            }
+            mac_error_free(e);
+        }
+        /* 补读：追加到窗口尾部 */
+        uint8_t* nb = mac_decoder_pull_ensure_capacity(pull, pull->prev + expect, err);
+        if (MAC_UNLIKELY(!nb)) return false;
+        int64_t read = pull->src.read(nb + pull->prev, expect, pull->usd);
+        mac_return_error_if_true(read < 0, err, MAC_ERROR_OPERATION_FAILED);
+        if (MAC_UNLIKELY(!read))
+            break; /* EOF：剩余半帧/尾帧丢弃（与 pull submit 同语义） */
+        pull->prev += (uint32_t)read;
+    }
 #ifdef _with_apef
     }
     else {
@@ -1476,6 +1468,7 @@ bool MAC_API mac_decoder_process_finish(mac_decoder_t* dec, uint8_t** ape, uint3
     }
     return false;
 }
+
 
 void MAC_API mac_decoder_reset(mac_decoder_t* dec) {
     if (MAC_UNLIKELY(!dec)) return;
