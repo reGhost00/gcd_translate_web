@@ -55,6 +55,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef MAC_API_STDCALL
 #define MAC_API __stdcall
@@ -169,6 +170,7 @@ typedef enum _mac_error_code : uint32_t {
     MAC_EOF,
     MAC_NEED_MORE_DATA,         /**< submission window too small; need larger */
     MAC_NEED_MORE_SPACE,        /**< output buffer too small; need larger */
+    MAC_ERROR_CANCELLED,
     MAC_ERROR_BAD_PARAMETER,
     MAC_ERROR_DECODER_FRAME,    /**< a frame's bitstream is malformed */
     MAC_ERROR_ENCODER_FRAME,    /**< the encoder could not produce a valid frame */
@@ -286,7 +288,24 @@ void MAC_API mac_misc_wave_s16_to_f32(const int16_t* src, float* dst, uint64_t f
 
 
 #pragma endregion // misc_wave
+
+/**
+ * Callback fired when an async convert completes. Always invoked on
+ * a worker thread — not the caller's thread — and at most once per
+ * `mac_*_convert_async` call.
+ *
+ * \param host the encoder/decoder handle originally associated with
+ *              the operation (handy for tying back to the caller's
+ *              bookkeeping; safe to ignore by passing NULL through).
+ * \param res  opaque result handle; pass to `mac_*_convert_finish`
+ *              when convenient. Ref-counted; outlasts the callback.
+ * \param usd  opaque user pointer forwarded verbatim from the
+ *              `_async` invocation.
+ */
+typedef void (MAC_API* pfn_mac_async_callback)(void* host, void* res, void* usd);
+
 #pragma endregion // misc
+
 #pragma region source
 #pragma region source_vfs
 /**
@@ -348,6 +367,79 @@ typedef struct _mac_data_source {
     pfn_mac_vfs_query_size  query;   /**< optional, must pair with seek */
     pfn_mac_notify          close;   /**< optional */
 } mac_data_source_t;
+
+
+/**
+ * \name Cancellation primitive
+ *
+ * `mac_cancellable_t` is a thread-safe, reference-counted flag used
+ * to ask long-running operations (convert / decode / encode) to
+ * stop cooperatively. The library never destroys the cancellable on
+ * its own — callers retain one ref for the duration of an operation
+ * and release it via `mac_cancellable_unref()` afterwards.
+ *
+ * Polling convention: long-running workers peek at the cancellable
+ * between coarse work units (between APE frames, between segment
+ * jobs, before issuing an IO call). Per-sample polling (e.g. inside
+ * `nn_compress`) is NOT supported — short-circuiting mid-frame would
+ * leave predictor state inconsistent, and the NN hot path is too
+ * tight for atomic checks anyway.
+ *
+ * `mac_cancellable_reset()` puts the object back into the not-cancelled
+ * state for reuse; in concurrent scenarios (multiple workers still
+ * polling a stale cancellable) prefer to allocate a fresh
+ * `mac_cancellable_new()` per operation rather than reset.
+ */
+typedef struct _mac_cancellable mac_cancellable_t;
+
+/**
+ * Allocate a new cancellable in the not-cancelled state. Reference
+ * count is 1; release with `mac_cancellable_unref()`.
+ */
+mac_cancellable_t* MAC_API mac_cancellable_new(void);
+
+/**
+ * Atomically set the cancellable to the cancelled state. Safe to
+ * call from any thread (including the cancelled worker itself,
+ * though that is unusual). Idempotent — calling repeatedly after
+ * the first set has no further effect until `mac_cancellable_reset()`
+ * is called.
+ */
+void MAC_API mac_cancellable_cancel(mac_cancellable_t* cancellable);
+
+/**
+ * Test the cancelled flag without any side effect. Returns true iff
+ * `mac_cancellable_cancel()` (or equivalent) has been called more
+ * recently than the last `mac_cancellable_reset()`.
+ */
+bool MAC_API mac_cancellable_is_cancelled(const mac_cancellable_t* cancellable);
+
+/**
+ * Reset the flag to not-cancelled. Useful when reusing a cancellable
+ * for a sequence of independent operations; in that case prefer
+ * allocating a fresh cancellable to avoid races with workers that
+ * may still be polling the previous operation.
+ */
+void MAC_API mac_cancellable_reset(mac_cancellable_t* cancellable);
+
+/**
+ * If the cancellable is set, fill `*err` (when non-NULL) with a
+ * `MAC_ERROR_CANCELLED` descriptor and return true. Intended to be
+ * called by the long-running entry points between work units; the
+ * returned boolean is the same as `mac_cancellable_is_cancelled()`
+ * (the side effect is only the error fill).
+ */
+bool MAC_API mac_cancellable_set_error_if_cancelled(mac_cancellable_t* cancellable, mac_error_t** err);
+
+/** Increment refcount; thread-safe. Returns the same pointer (or NULL). */
+mac_cancellable_t* MAC_API mac_cancellable_ref(mac_cancellable_t* cancellable);
+
+/** Decrement refcount; frees at zero. NULL-safe. */
+void MAC_API mac_cancellable_unref(mac_cancellable_t* cancellable);
+
+/** Decrement refcount exactly once and null the caller's pointer. */
+void MAC_API mac_cancellable_free(mac_cancellable_t* cancellable);
+
 #pragma region codec_encoder
 /**
  * \name Encoder
@@ -372,6 +464,7 @@ typedef struct _mac_encoder_config {
     mac_wavefmt_t pcm_format;          /**< input PCM layout */
     uint32_t      samples_per_block;   /**< APE blocks per frame (e.g. 73728) */
     uint8_t       adpcm_bps;           /**< legacy field (informational; codec is s16 PCM-native) */
+    mac_encode_levels_e level;         /**< compression level */
     uint32_t      storage_block_align; /**< unused, derived from pcm_format.block_align */
     uint64_t      total_pcm_frames;    /**< if 0, total length is computed from submit data */
 } mac_encoder_config_t;
@@ -407,6 +500,68 @@ mac_encoder_t* MAC_API mac_encoder_new_with_config(const mac_encoder_config_t* c
 
 /** Shortcut: default push encoder (probe WAV header from first submit). */
 mac_encoder_t* MAC_API mac_encoder_new();
+
+
+/**
+ * Whole-file encode driver (sync). Reads PCM from `pin` (any format
+ * ffprobe recognises — including WAV / FLAC / MP3 / raw s16le via the
+ * bundled input helpers), encodes a level-NORMAL APE file and writes
+ * it atomically to `pout`. Multithreaded internally: PCM is split
+ * into whole APE-frame segments and encoded in parallel, then
+ * assembled serially on a single IO thread so the on-disk seek
+ * table / MD5 / FixupFrame chain stays correct.
+ *
+ * \param pin          path to the source audio.
+ * \param pout         destination `.ape` path. On any failure or
+ *                     cancellation `pout` is left untouched (the
+ *                     library writes to `<pout>.tmp` and renames over
+ *                     on success).
+ * \param cancellable  optional; when non-NULL, polled between APE-frame
+ *                     units. On cancellation the temp file is removed
+ *                     and `*err` is set to `MAC_ERROR_CANCELLED`.
+ * \param[out] err     error descriptor on failure.
+ *
+ * \return true on success.
+ */
+bool MAC_API mac_encoder_convert(const char* pin, const char* pout,
+                                 mac_cancellable_t* cancellable,
+                                 mac_error_t** err);
+
+/**
+ * Whole-file encode driver (async). Same internal pipeline as
+ * `mac_encoder_convert` — kicked off onto the library's internal
+ * worker pool, non-blocking. Returns immediately; on completion the
+ * caller-supplied `cb` is invoked on a worker thread with the GLib-
+ * style `(host, res, usd)` triple and the caller is expected to call
+ * `mac_encoder_convert_finish` from any thread to extract the APE
+ * blob.
+ *
+ * \param pin          source audio path (same as `mac_encoder_convert`).
+ * \param cancellable  optional, same semantics as the sync version.
+ * \param cb           GLib-style ready callback. Invoked at most once
+ *                     per call; safe to call from any thread.
+ * \param usd          opaque user pointer forwarded to `cb`.
+ */
+void MAC_API mac_encoder_convert_async(const char* pin,
+                                       mac_cancellable_t* cancellable,
+                                       pfn_mac_async_callback cb,
+                                       void* usd);
+
+/**
+ * Extract the APE blob from a previously kicked-off async convert.
+ *
+ * Called from the ready callback or any thread thereafter. Blocks
+ * until the worker is done if necessary. On success `*bytes` is
+ * populated with the APE byte count and the returned buffer is
+ * owned by the caller (free with `mac_misc_free`). The opaque `enc`
+ * handle is released internally before returning; the caller should
+ * not call `mac_encoder_free` on it.
+ *
+ * On failure returns NULL and fills `*err` (when non-NULL). `*bytes`
+ * is left zeroed.
+ */
+uint8_t* MAC_API mac_encoder_convert_finish(mac_encoder_t* enc, void* res,
+                                            uint32_t* bytes, mac_error_t** err);
 
 /**
  * Get the codec parameters actually in use: APE block size,
@@ -508,7 +663,6 @@ bool MAC_API mac_encoder_finish(mac_encoder_t* enc, const uint8_t* blob, uint32_
 
 /** Discard every cached state; reuse the encoder for a new stream. */
 void MAC_API mac_encoder_reset(mac_encoder_t* enc);
-
 #pragma endregion // codec_encoder
 #pragma region codec_decoder
 /**
@@ -738,6 +892,165 @@ void MAC_API mac_decoder_reset(mac_decoder_t* dec);
 
 #pragma endregion // codec_decoder
 #pragma endregion // codec
+
+#pragma region highlevel
+/**
+ * \name High-level "convert" family
+ *
+ * Whole-file encode / decode drivers built on top of the
+ * `mac_encoder_t` / `mac_decoder_t` primitives. All variants are
+ * internally multithreaded and respect `mac_cancellable_t` for
+ * cooperative abort (cancellable is polled between APE frames, not
+ * inside the per-sample NN filter — see the cancellable section).
+ *
+ * Two temporal styles mirror GLib's `g_*_async` + `g_*_finish`:
+ *   - **Sync**  — `mac_encoder_convert(...)` blocks until done.
+ *   - **Async** — `mac_encoder_convert_async(...)` returns immediately;
+ *                a ready callback fires on a worker thread, and the
+ *                caller calls `mac_encoder_convert_finish` to take
+ *                the result.
+ *
+ * Both encode forms produce an in-memory APE blob; the sync variant
+ * writes it to `pout` (atomic temp + rename), the async variant hands
+ * the blob to the caller for them to write wherever they want.
+ *
+ * Decoder counterparts mirror the encoder APIs and produce a
+ * caller-owned int16 PCM buffer (or float via the playback helpers).
+ */
+#pragma region highlevel_threads
+/**
+ * \name Thread pool for the high-level convert APIs
+ *
+ * The high-level family lazily allocates a process-wide worker pool
+ * used by `mac_*_convert*`. These two setters adjust the pool size;
+ * defaults are conservative (≤ 4 workers on first call) so call-sites
+ * that never touch the convert APIs pay zero thread-cost.
+ */
+
+/**
+ * Set the worker count used by the high-level convert APIs. `n = 0`
+ * disables multithreading (each convert call runs serially in the
+ * caller's thread); values above `MAC_HL_MAX_THREADS` are clamped.
+ * May be called between convert operations; in-flight workers are
+ * not interrupted.
+ */
+void MAC_API mac_high_level_set_threads(uint32_t n);
+
+/** Get the current high-level worker count (0 == serial fallback). */
+uint32_t MAC_API mac_high_level_get_threads(void);
+
+#pragma endregion // highlevel_threads
+
+#pragma region highlevel_async
+
+/**
+ * Opaque GLib-style async result handle. Lifetime extends past the
+ * ready callback and until the last `mac_async_result_unref`; cancel
+ * is implicit by way of the operation's `mac_cancellable_t`.
+ *
+ * The async callback signature `pfn_mac_async_callback` is declared
+ * up in the `misc` region (before `source`) so it's visible to
+ * every codepath that needs it.
+ */
+typedef struct _mac_async_result mac_async_result_t;
+
+/** Increment refcount. NULL-safe. Thread-safe. */
+mac_async_result_t* MAC_API mac_async_result_ref(mac_async_result_t* res);
+
+/** Decrement refcount; frees at zero. NULL-safe. */
+void MAC_API mac_async_result_unref(mac_async_result_t* res);
+
+/** Test whether the operation has finished (success or failure). */
+bool MAC_API mac_async_result_is_ready(const mac_async_result_t* res);
+
+/**
+ * Fetch the operation's error descriptor (if any). Returned pointer
+ * is a borrowed reference — do not free.
+ */
+bool MAC_API mac_async_result_get_error(const mac_async_result_t* res,
+                                       mac_error_t** err);
+
+/** Get the produced APE / PCM byte count (0 if not ready or failed). */
+uint32_t MAC_API mac_async_result_get_bytes(const mac_async_result_t* res);
+
+#pragma endregion // highlevel_async
+
+#pragma region highlevel_convert
+
+/** Common options for the file-level convert APIs. All-zero is
+ *  "use library defaults": NORMAL compression level, threads taken
+ *  from `mac_high_level_get_threads`. */
+typedef struct _mac_convert_options {
+    /** Encode-side compression level. `MAC_ENCODE_LEVEL_FAST` (=0)
+     *  selects the historical default (NORMAL). Ignored on decode. */
+    mac_encode_levels_e level;
+    /** Per-call worker count override; `0` falls back to
+     *  `mac_high_level_get_threads`. */
+    uint32_t max_threads;
+    /** Reserved for future use (e.g. preserve tags from input WAV);
+     *  must be `false`. */
+    bool    reserved;
+} mac_convert_options_t;
+
+/**
+ * Whole-file decode driver (sync). Reads the APE file at `pin`,
+ * decodes every container frame in parallel (segment-split along
+ * the seek table; each segment owns its own `pred_t` / range coder
+ * / NN state), assembles the PCM in arrival order, and writes it as
+ * an interleaved s16le WAV at `pout`.
+ *
+ * On any failure or cancellation `pout` is left untouched (atomic
+ * temp + rename over the destination). `cancellable` polled between
+ * segments yields worst-case ~1 segment of latency before abort.
+ *
+ * \param pin          path to the source `.ape`.
+ * \param pout         destination `.wav` path; must be writable.
+ * \param options      reserved for future tuning (NULL ok). Decode
+ *                     doesn't read it today.
+ * \param cancellable  optional cancellation flag.
+ * \param[out] err     error descriptor on failure.
+ */
+bool MAC_API mac_decoder_convert(const char* pin, const char* pout,
+                                 const mac_convert_options_t* options,
+                                 mac_cancellable_t* cancellable,
+                                 mac_error_t** err);
+
+/**
+ * Whole-file decode driver (async). Same internal pipeline as
+ * `mac_decoder_convert`, non-blocking. On completion the supplied
+ * `cb` is invoked on a worker thread; the caller then calls
+ * `mac_decoder_convert_finish` from any thread to extract the PCM.
+ *
+ * \param pin          source `.ape` path.
+ * \param options      reserved, NULL ok.
+ * \param cancellable  optional cancellation flag.
+ * \param cb           ready callback fired exactly once.
+ * \param usd          user data forwarded to `cb`.
+ */
+void MAC_API mac_decoder_convert_async(const char* pin,
+                                       const mac_convert_options_t* options,
+                                       mac_cancellable_t* cancellable,
+                                       pfn_mac_async_callback cb,
+                                       void* usd);
+
+/**
+ * Extract the decoded PCM from a previously kicked-off async decode.
+ * Blocks until the worker is finished. On success returns the
+ * PCM byte count via `*bytes_out` and the format descriptor via
+ * `*wfe_out` (both may be NULL), and the returned buffer is owned
+ * by the caller (free with `mac_misc_free`). The decoder handle
+ * pointed to by the `host` argument is released internally before
+ * returning.
+ *
+ * On failure returns NULL and populates `*err`.
+ */
+int16_t* MAC_API mac_decoder_convert_finish(mac_decoder_t* dec, void* res,
+                                            uint32_t* bytes_out,
+                                            mac_wavefmt_t* wfe_out,
+                                            mac_error_t** err);
+
+#pragma endregion // highlevel_convert
+#pragma endregion // highlevel
 
 
 

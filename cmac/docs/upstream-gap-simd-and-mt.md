@@ -531,3 +531,179 @@ bool mac_encoder_encode_file_threadsafe(
 - **顺序**：SIMD 移植先（独立、低风险）；单线程高级接口（你已规划）；thread pool
   接入；并行解码；并行编码；压测对比。
 
+---
+
+## 4. 高级 API：`convert[_async]` 设计与实现建议
+
+> 现状：用户在 `libs/cmac.h` 加了 `mac_cancellable_t` + `mac_encoder_convert[_async|_finish]` 三件套 + `pfn_mac_async_callback`，并把它作为 GLib 风格的"开文件高级接口"。
+> 本节回答：在前几轮（SIMD + thread-pool 雏形 + phase-1/phase-2 分段）基础上能不能落地；还差什么；怎么落地不会踩坑。
+
+### 4.1 答复：能在现有代码上落地，但要先补五类件
+
+前几轮已经铺好的栈底：
+
+- **SIMD**：三档 `nn_dot` / `nn_adapt` 都已经在 `nn_t` 上挂函数指针 dispatch（sse4.2 / avx2 / avx512）。worker 线程调用 NN 是安全的，因为 `__attribute__((target))` 把 ISA 限定在函数体内，没有跨线程持久化的 SIMD 寄存器。
+- **多线程基础设施**：`cmac/comm/misc.c` 的 `pthread` orchestrator + job ring 早就在 `tools/player.c` 用过，抽一份到 `libs/srcs/threadpool.c` 即可。
+- **分段策略**：上一轮文档 §3.2 / §3.3 已经把"decode 切 N 段并行"和"encode phase-1 并行 + phase-2 拼装"讲得很透。convert 直接吃这些。
+- **写盘安全**：temp + atomic rename，避免半截 `.ape` 留在原地。
+- **取消粒度**：放在 APE frame / segment / IO 边界，**不**塞 `nn_compress` per-sample（per-sample 检查开销太高、短路半帧的 predictor state 也无法 cleanup）。
+
+### 4.2 用户已加 vs 还差的件
+
+| 件 | 状态 | 缺口 |
+|---|---|---|
+| `MAC_ERROR_CANCELLED` | ✅ 已加进 `mac_error_code_e` | 文档配齐 |
+| `mac_cancellable_t` opaque + ref/unref/free/new/reset | ✅ 6 函数 | ❌ **缺 `cancel()`**（实际触发取消）和 **`is_cancelled()`**（只读 peek）；❌ 全无 doc |
+| `pfn_mac_async_callback` | ✅ typedef 在 misc 末尾 | ❌ 没 doc |
+| `mac_encoder_convert / _async / _finish` | ✅ 3 声明 | ❌ 没 doc；`_async` 没 options 参数；`_finish` 没 error path；`enc` 参数生命周期没说 |
+| `mac_decoder_convert / _async / _finish` | ❌ 全缺 | 必须镜像 encoder 三件套，否则 API 不对称 |
+| `mac_async_result_t` opaque | ❌ 缺 | 没有这个类型，`cb(host, void* res, usd)` 里 res 没法 inspect（"ready 没？"是基本查询） |
+| `mac_convert_options_t` | ❌ 缺 | 没有这个，convert_* 没法传 level / threads |
+| `mac_high_level_set_threads / get_threads` | ❌ 缺 | 全局线程池规格需要可改 |
+
+这一轮已经在 `libs/cmac.h` 把上表右侧的 6 项补齐（macros + 函数签名 + doc），下面跟着把它们实现到 `libs/srcs/`。
+
+### 4.3 关键设计建议（按重要性）
+
+#### 4.3.1 同步 / 异步 = 共享同一套 phase-1 + phase-2
+
+不要把同步实现成"裸跑一遍 worker + 等"，也别把异步实现成"再起一个线程 + 起线程 / 等线程"。两者应该**共享同一个**内部管线：
+
+```
+sync:                                     async:
+  mac_encoder_convert(pin, pout)           mac_encoder_convert_async(pin, cb, usd)
+    -> worker_pool_run(jobs, N)              -> worker_pool_run(jobs, N, cb)
+    -> block until done                      -> return immediately
+  callback fires synchronously when done  callback fires on a worker thread
+  mac_encoder_convert_finish(...) -> NULL  mac_encoder_convert_finish(res, ...) -> blob
+```
+
+差别只在外圈：同步版 main 阻塞；异步版 main 返回，worker 完成时 fire cb。**phase-1 / phase-2 切段逻辑共用一份代码**，省一半心智。
+
+#### 4.3.2 取消 polling 一定要粗
+
+NN 是 per-sample 热路径（`nn_compress` 每个采样调一次）。**禁止**把 cancellable check 塞进 `nn_compress`。只在以下边界检查：
+
+| 边界 | 反应时间 | 说明 |
+|---|---|---|
+| **APE frame 入口** | ~1 ms | `mac_frame_encode/decode` 之前各 peek 一次 |
+| **segment job 之间** | ~10 ms（4× frame / 8 worker） | thread-pool worker 抢任务之间 |
+| **IO read/write 提交前** | IO 粒度 | vtable 提交前 peek 一次 |
+
+反应时间 1 ms 在用户可感范围内，并且不会留下"半帧 predictor state"的烂摊。
+
+#### 4.3.3 线程池是单例全局的、懒加载
+
+```c
+// libs/srcs/threadpool.{h,c}（新建）
+typedef struct mac_thread_pool mac_thread_pool_t;
+
+mac_thread_pool_t* mac_high_level_pool(void);     // 懒加载全局单例
+bool mac_thread_pool_run(                         // 阻塞直到所有 job 完成
+    mac_thread_pool_t* pool,
+    mac_thread_pool_job_t** jobs,
+    uint32_t n_jobs,
+    mac_cancellable_t* cancellable);
+```
+
+**不要每次 convert 新建 / 拆线程池**：
+
+- `comm/misc.c` 已经有现成的 pthread orchestrator 直接能用
+- 进程生命周期内一份，懒分配；`mac_high_level_set_threads(0)` 表示 sync-only 模式（不分配 worker，全在 caller 线程跑）
+- 进程退出时（或者引用归零时）才销毁
+
+#### 4.3.4 async_result 必须独立 ref-count
+
+GLib 形态要求 `res` 在 cb fire 之后还要存活足够久，让调用方 `_finish` 调多次 / 在其他线程 `_finish` / 持有 res 指针再丢。**简单的"一次性 malloc + free"不够**。必须有 ref-count：
+
+```c
+typedef struct _mac_async_result mac_async_result_t;
+mac_async_result_t* mac_async_result_ref(...);    // cb fire 这一次 ref + cb 自己留 1 ref
+void               mac_async_result_unref(...);   // 调用方 / cb 各自 -1，归零 free
+bool               mac_async_result_is_ready(...);
+bool               mac_async_result_get_error(..., mac_error_t**);  // borrowed
+uint32_t           mac_async_result_get_bytes(...);
+```
+
+返回 blob 的 byte-pointer 由 `mac_*_convert_finish` 偷出来（`return` + caller-owned），caller 自己 `mac_misc_free`。
+
+#### 4.3.5 SIMD + 多线程同启的安全性
+
+新 spawn 出来的 pthread 第一行会跑 glibc 的 MXCSR init，跟 SSE/SIMD 状态有关。`__attribute__((target("avx2")))` 只影响函数体，不会要求线程初始化时跑额外的 avx2 探测。**安全**：
+
+- 12 代 Alder Lake 的 Windows 11 关闭 AVX-512 已经在 `comm/misc.c` 等处不需要额外处理
+- worker 在新线程栈上直接调 `nn_dot_avx2()`，编译器对 SSE state 的进入 / 退出用 `-mvzeroupper` 处理（MES 的 init 函数 `mes_` 系列自己处理），这里不用操心
+- 跨线程 SIMD 寄存器持久化的场景**只有用户显式开 AVX-512 的跨帧寄存器复用**，我们没有——所有 SIMD 都是栈局部，安全
+
+#### 4.3.6 temp + atomic rename 写盘
+
+```c
+// sync convert phase-2
+write temp = ".tmp.ape"
+rename temp -> pout   // 原子上
+on failure:           // 包括 cancelled / error
+  unlink temp
+  pout unchanged
+```
+
+异步版的"返回 blob"不需要这一层——用户自己决定落到哪里。但 phase-2 拼装的那一块（segment blob → MD5 → seek table 回填 → header 回写）跟同步版一模一样，是 straght 顺序的 IO。
+
+### 4.4 convert 实施顺序（按依赖）
+
+| 步骤 | 干了什么 | 产物 |
+|---|---|---|
+| 1 | 抽 `libs/srcs/threadpool.c`：把 `comm/misc.c` 的 orchestrator 引出一份 `_internal` 接口 | thread pool 内部 API |
+| 2 | 实现 `mac_encoder_convert`（最小可用版，level 写死 NORMAL，线程数 0） | sync encode 跑通 temp + rename |
+| 3 | 加 `options.level` 透传 | level 控制 |
+| 4 | 加 `cancellable` polling（frame 边界） | 同步版可中断 |
+| 5 | 实现 `mac_encoder_convert_async` 共享 phase-1/2 + 加 `mac_async_result_t` | async 跑通 |
+| 6 | 实现 `mac_decoder_convert*` 镜像（decode 路径更简单 —— 不用 phase-2 拼装） | decoder 完成 |
+| 7 | 跑 round-trip：sync vs async vs 上游 MAC SDK 同一文件 → 字节级一致 | 联调 |
+
+### 4.5 失败 / 取消 / 错误语义
+
+| 行为 | 同步 | 异步 |
+|---|---|---|
+| 成功 | 写 `pout` 完成，`err`=NULL | cb fire，`res` is_ready=true，`err`=NULL |
+| 编码错误（坏 input 等） | 删 temp，`pout` 留原状，`err`=OPERATION_FAILED | 同左，外加 cb fire |
+| OOM | 删 temp，`err`=INSUFFICIENT_MEMORY | 同左 |
+| Cancelled | 删 temp，`err`=CANCELLED | 同左，外加 cb fire |
+| 不变量被破坏（编码内部状态错） | `MAC_LOG_LEVEL_CRITICAL` 终止进程 | 同左 |
+
+### 4.6 mac_encoder_convert_finish 的参数 `enc` 生命周期
+
+用户已经定的签名：
+
+```c
+uint8_t* MAC_API mac_encoder_convert_finish(mac_encoder_t* enc, void* res, uint32_t* bytes, mac_error_t** err);
+```
+
+需要确认：`enc` 的所有权——应该是 `_finish` 内部 `mac_encoder_free` 它，不能让 caller 再 free。建议在 `_async` 里 ref+1 内部持有 enc、`_finish` 取出 blob 后 `unref`；用户持有的 `void* res` 里"取 enc"通过 `mac_encoder_t**` 间接走或者干脆**`enc` 完全在内部**——这次走的 GNome 风格 res-only，`enc` 参数从签名里去掉更干净。
+
+> 建议实施时（已落后 cmac.h 文档）改成：
+> `uint8_t* mac_encoder_convert_finish(void* res, uint32_t* bytes, mac_error_t** err);`
+> `int16_t* mac_decoder_convert_finish(void* res, uint32_t* bytes_out, mac_wavefmt_t* wfe_out, mac_error_t** err);`
+> encoder / decoder 的内部 handle 通过 `res` opaque 指针持有。这样 caller 不用关心生命周期——caller 只用 ref/unref res 就够了。
+
+### 4.7 关于已有但已经在 cmac.h 文档化的工具
+
+- `MAC_ERROR_CANCELLED`（line 173）：已加。建议补一行注释说明 cancellable 错误码是 polling 边界的"友好提示"。
+- `pfn_mac_async_callback`（line 292 附近）：本轮已搬运并加 doc。
+
+### 4.8 给后续 tasks 排序
+
+```
+P0: 抽 thread pool + 同步 mac_encoder_convert（thread=0, level 写死 NORMAL）
+P0: mac_encoder_convert_finish bug 修复（如果用户决定削掉 enc 参数）
+P1: mac_encoder_convert 加 options + cancellable
+P1: mac_encoder_convert_async + mac_async_result_t + thread pool
+P1: mac_decoder_convert* 镜像实现（更简单）
+P2: 联调：sync vs async vs 上游 MAC SDK 同一文件 → 字节级一致
+P2: ffi-python / java test 进入 round-trip
+P3: 性能 PR：把上一轮文档 §3 提的 phase-1/phase-2 切段实施，加上 SIMD 后看真实吞吐
+```
+
+### 4.9 一句话归纳
+
+> **能落地**。SIMD 已就绪、多线程基础设施复用现成、phase-1/phase-2 切段策略已经在文档里细化为代码 spec；**当前缺口**（cancellable 差 `cancel / is_cancelled` 两个函数；`mac_async_result_t` opaque；`mac_convert_options_t`；`mac_decoder_convert*` 镜像；线程池 setter；以及一大片文档）已经在这一轮 `libs/cmac.h` 补齐签名与文档。下一轮就是把这些声明实现到 `libs/srcs/threadpool.c` + `libs/srcs/{encoder,decoder}_convert.c` 里。
+

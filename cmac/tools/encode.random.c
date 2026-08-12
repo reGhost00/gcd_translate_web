@@ -718,6 +718,10 @@ static uint8_t* gen_sine_wav(size_t* out_size)
 /*                                   cmac encoder                              */
 /* ========================================================================== */
 
+/* Forward decl so build_encoder_cfg (defined right after the blob helpers)
+ * can call it before the implementation lands later in the file. */
+static mac_encode_levels_e pick_random_level(void);
+
 typedef struct _blob_src {
     const uint8_t* data;
     size_t size;
@@ -756,7 +760,34 @@ static void build_encoder_cfg(const pcm16_t* pcm, mac_encoder_config_t* cfg)
     cfg->pcm_format.block_align = (uint16_t)(pcm->channels * 2);
     cfg->pcm_format.avg_bytes_per_sec = pcm->sample_rate * pcm->channels * 2;
     cfg->total_pcm_frames = pcm->frames;
+    /* Pick a random level per invocation. EXTRA and INSANE are weighted a
+     * bit heavier than the others so the random walk actually hits them on
+     * short runs (they cost 4x / 16x per frame, so the default uniform
+     * distribution can easily skip them). The user's first-pass review of
+     * this helper was to hardcode EXTRA/INSANE — we keep that bias here
+     * rather than escalating to a uniform walk. */
+    cfg->level = pick_random_level();
 }
+
+/* Random compression level (5-way table). EXTRA/INSANE over-represented so
+ * a single test invocation exercises the deep NN-filter chain from CODEC_ANALYSIS.md
+ * §7 (256+32 and 1280+256+16 stage NN chains) without having to spawn a
+ * dedicated EXTRA/INSANE-only run. */
+static mac_encode_levels_e pick_random_level(void)
+{
+    /* 1× FAST, 3× NORMAL, 3× HIGH, 3× EXTRA, 2× INSANE — 12 entries. */
+    static const mac_encode_levels_e table[12] = {
+        MAC_ENCODE_LEVEL_FAST,
+        MAC_ENCODE_LEVEL_NORMAL, MAC_ENCODE_LEVEL_NORMAL, MAC_ENCODE_LEVEL_NORMAL,
+        MAC_ENCODE_LEVEL_HIGH,   MAC_ENCODE_LEVEL_HIGH,   MAC_ENCODE_LEVEL_HIGH,
+        MAC_ENCODE_LEVEL_EXTRA,  MAC_ENCODE_LEVEL_EXTRA,  MAC_ENCODE_LEVEL_EXTRA,
+        MAC_ENCODE_LEVEL_INSANE, MAC_ENCODE_LEVEL_INSANE,
+    };
+    return table[(size_t)rand() % (sizeof(table) / sizeof(table[0]))];
+}
+
+/* Forward decls so callers above don't need to be reordered. */
+static void build_encoder_cfg(const pcm16_t* pcm, mac_encoder_config_t* cfg);
 
 static bool append_result_bytes(convert_result_t* r, const uint8_t* data, uint32_t size)
 {
@@ -1280,11 +1311,20 @@ static bool test_convert_wav_push_submit_with_cmac(const uint8_t* wav, size_t si
     {
         return false;
     }
-    mac_encoder_t* enc = mac_encoder_new();
+    /* The `mac_encoder_new` path probes the WAV header, but it does NOT take
+     * a config so it can't get a random level. Build a one-off config
+     * explicitly so EXTRA/INSANE show up here too. */
+    mac_encoder_config_t cfg;
+    build_encoder_cfg(&r->pcm, &cfg);
+    mac_error_t* e = NULL;
+    mac_encoder_t* enc = mac_encoder_new_with_config(&cfg, &e);
     if (P_UNLIKELY(!enc))
     {
+        if (e)
+            mac_error_print_and_free(e);
         return false;
     }
+    printf("    level=%u\n", (unsigned)cfg.level);
     bool ok = push_chunked_driver(enc, wav, size, false, r);
     mac_encoder_free(enc);
     return ok;
@@ -1296,11 +1336,19 @@ static bool test_convert_wav_push_finish_with_cmac(const uint8_t* wav, size_t si
     {
         return false;
     }
-    mac_encoder_t* enc = mac_encoder_new();
+    /* See test_convert_wav_push_submit_with_cmac above — go through config
+     * to get a random level. */
+    mac_encoder_config_t cfg;
+    build_encoder_cfg(&r->pcm, &cfg);
+    mac_error_t* e = NULL;
+    mac_encoder_t* enc = mac_encoder_new_with_config(&cfg, &e);
     if (P_UNLIKELY(!enc))
     {
+        if (e)
+            mac_error_print_and_free(e);
         return false;
     }
+    printf("    level=%u\n", (unsigned)cfg.level);
     bool ok = push_finish_driver(enc, wav, size, r);
     mac_encoder_free(enc);
     return ok;
@@ -1312,11 +1360,19 @@ static bool test_convert_wav_source_submit_with_cmac(const uint8_t* wav, size_t 
     {
         return false;
     }
-    mac_encoder_t* enc = mac_encoder_new();
+    /* See test_convert_wav_push_submit_with_cmac above — go through config
+     * to get a random level. */
+    mac_encoder_config_t cfg;
+    build_encoder_cfg(&r->pcm, &cfg);
+    mac_error_t* e = NULL;
+    mac_encoder_t* enc = mac_encoder_new_with_config(&cfg, &e);
     if (P_UNLIKELY(!enc))
     {
+        if (e)
+            mac_error_print_and_free(e);
         return false;
     }
+    printf("    level=%u\n", (unsigned)cfg.level);
     bool ok = push_chunked_driver(enc, wav, size, true, r);
     mac_encoder_free(enc);
     return ok;
@@ -1328,11 +1384,19 @@ static bool test_convert_wav_source_finish_with_cmac(const uint8_t* wav, size_t 
     {
         return false;
     }
-    mac_encoder_t* enc = mac_encoder_new();
+    /* See test_convert_wav_push_submit_with_cmac above — go through config
+     * to get a random level. */
+    mac_encoder_config_t cfg;
+    build_encoder_cfg(&r->pcm, &cfg);
+    mac_error_t* e = NULL;
+    mac_encoder_t* enc = mac_encoder_new_with_config(&cfg, &e);
     if (P_UNLIKELY(!enc))
     {
+        if (e)
+            mac_error_print_and_free(e);
         return false;
     }
+    printf("    level=%u\n", (unsigned)cfg.level);
     bool ok = push_finish_driver(enc, wav, size, r);
     mac_encoder_free(enc);
     return ok;

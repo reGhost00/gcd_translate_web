@@ -955,6 +955,11 @@ static bool mac_encoder_init_from_wave(mac_encoder_t* enc, const mac_pcm_wave_in
 static bool mac_encoder_init_core(mac_encoder_t* enc, const mac_encoder_config_t* cfg, mac_error_t** err) {
     if (cfg) {
         memcpy(&enc->cfg, cfg, sizeof(mac_encoder_config_t));
+        /* cfg->level is the only knob from the user; carry it into the
+         * internal `compression_level` slot before anything else consumes it.
+         * `ensure_ape_builder` keeps a lazy "if 0 -> NORMAL" fallback so
+         * callers that don't set level still get the historical default. */
+        enc->compression_level = cfg->level;
         if (MAC_UNLIKELY(!mac_encoder_init_config(enc, &cfg->pcm_format, err)))
             return false;
         enc->state = E_ENCODER_STATE_WORKING;

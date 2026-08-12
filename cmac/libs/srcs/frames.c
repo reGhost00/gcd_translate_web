@@ -443,18 +443,48 @@ static void roll_inc(predictor_roll_t *r)
     }
 }
 
-/* NN filter limited to order 16/64 (NORMAL/HIGH) */
+/* Maximum NN filter order across every compression level. EXTRA_HIGH uses a
+ * 256-tap NN0 chain that runs before the 32-tap NN1; INSANE chains a 1280-tap
+ * NN0 -> 256-tap NN1 -> 16-tap NN2 (upstream CODEC_ANALYSIS.md §7). We size the
+ * static buffers to fit the deepest NN so all five levels share one struct
+ * layout and the SIMD loops stay order-agnostic. Cost: ~36 KB per pred_t (one
+ * for X, one for Y on stereo) — see the stack-budget note below. */
+#define NN_ORDER_MAX 1280
+
+/* NN filter; capacity sized for any level up to INSANE. */
 typedef struct _predictor_nn {
     int order;
     int shift;
     int one;
-    int M[128];
-    short in_store[NN_WIN + 128];
-    short *in_cur;
-    short d_store[NN_WIN + 128];
-    short *d_cur;
     int avg;
+    int M[NN_ORDER_MAX];
+    short in_store[NN_WIN + NN_ORDER_MAX];
+    short *in_cur;
+    short d_store[NN_WIN + NN_ORDER_MAX];
+    short *d_cur;
 } predictor_nn_t;
+
+/* Per-level NN filter chain. The order of entries matches the upstream
+ * chain ordering: index 0 = the first NN applied on compress (innermost
+ * decompress-wise), index N-1 = outermost (reversed on decompress).
+ * See /docs/upstream-gap-simd-and-mt.md §3 / Source/MACLib/NNFilter.h. */
+typedef struct {
+    int order;
+    int shift;
+} nn_cfg_t;
+
+static const struct {
+    int count;
+    nn_cfg_t chain[3];
+} LEVEL_NN[] = {
+    [0]                      = {0},
+    [MAC_ENCODE_LEVEL_FAST]   = {0},
+    [MAC_ENCODE_LEVEL_NORMAL] = {1, {{16,   11}, { 0,  0}, { 0,  0}}},
+    [MAC_ENCODE_LEVEL_HIGH]   = {1, {{64,   11}, { 0,  0}, { 0,  0}}},
+    [MAC_ENCODE_LEVEL_EXTRA]  = {2, {{256,  13}, {32, 10}, { 0,  0}}},
+    [MAC_ENCODE_LEVEL_INSANE] = {3, {{1280, 15}, {256, 13}, {16, 11}}},
+};
+#define LEVEL_NN_COUNT (sizeof(LEVEL_NN) / sizeof(LEVEL_NN[0]))
 
 static int nn_dot_scalar(const short *a, const int *m, int order)
 {
@@ -916,8 +946,11 @@ typedef struct {
     predictor_roll_t adaptA;
     predictor_roll_t adaptB;
     int lastA;
-    predictor_nn_t nn0;
-    int has_nn;
+    /* Chain of NN filters (EXTRA_HIGH = 2 stages, INSANE = 3 stages, the
+     * others 0 or 1). The static buffers are sized to the deepest chain
+     * (INSANE), so unused slots cost zero extra work after init. */
+    predictor_nn_t nn[3];
+    int nn_count;
 } pred_t;
 
 static void pred_setup(pred_t *p, mac_encode_levels_e level)
@@ -929,13 +962,16 @@ static void pred_setup(pred_t *p, mac_encode_levels_e level)
     roll_init(&p->predB, 8);
     roll_init(&p->adaptA, 8);
     roll_init(&p->adaptB, 8);
-    p->has_nn = 0;
-    if (level == MAC_ENCODE_LEVEL_NORMAL) {
-        nn_init(&p->nn0, 16, 11);
-        p->has_nn = 1;
-    } else if (level == MAC_ENCODE_LEVEL_HIGH) {
-        nn_init(&p->nn0, 64, 11);
-        p->has_nn = 1;
+    /* Default to FAST (no NN) when level is out-of-range; this is the same
+     * fallback callers elsewhere already use (see encoder.c decoder.c). */
+    uint16_t idx = (uint16_t)level;
+    if (idx == 0 || idx >= LEVEL_NN_COUNT)
+        idx = MAC_ENCODE_LEVEL_FAST;
+    p->nn_count = LEVEL_NN[idx].count;
+    for (int k = 0; k < p->nn_count; k++) {
+        nn_init(&p->nn[k],
+                LEVEL_NN[idx].chain[k].order,
+                LEVEL_NN[idx].chain[k].shift);
     }
 }
 
@@ -960,7 +996,7 @@ static void pred_flush(pred_t *p)
     p->MA[1] = 317;
     p->MA[2] = -109;
     p->MA[3] = 98;
-    if (p->has_nn) nn_flush(&p->nn0);
+    for (int k = 0; k < p->nn_count; k++) nn_flush(&p->nn[k]);
     p->lastA = 0;
 }
 
@@ -999,8 +1035,10 @@ static int pred_compress(pred_t *p, int nA, int nB)
     for (i = 0; i < 9; i++)
         pM[i] += pAdapt[i] * dir;
 
-    if (p->has_nn)
-        nOut = nn_compress(&p->nn0, nOut);
+    if (p->nn_count > 0) {
+        for (int k = 0; k < p->nn_count; k++)
+            nOut = nn_compress(&p->nn[k], nOut);
+    }
 
     roll_inc(&p->pred);
     roll_inc(&p->adapt);
@@ -1016,8 +1054,11 @@ static int pred_decompress(pred_t *p, int nA, int nB)
     int dir;
     int nResult;
 
-    if (p->has_nn)
-        a = nn_decompress(&p->nn0, a);
+    if (p->nn_count > 0) {
+        /* Decompress order: inverse of compress. */
+        for (int k = p->nn_count - 1; k >= 0; k--)
+            a = nn_decompress(&p->nn[k], a);
+    }
 
     p->predA.cur[0] = p->lastA;
     p->predA.cur[-1] = p->predA.cur[0] - p->predA.cur[-1];
