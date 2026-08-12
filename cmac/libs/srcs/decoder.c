@@ -1,7 +1,6 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "ape_frame.h"
 #include "cmac.h"
 #include "cter.h"
 #include "inner.h"
@@ -508,7 +507,7 @@ static bool mac_decoder_ape_working_passthrough(mac_decoder_t* dec, const uint8_
     uint32_t total = 0;
     uint32_t pos = dec->ape_file_pos;
     uint16_t level = dec->ape_info.compression_level;
-    if (!level) level = E_APE_BUILDER_LEVEL_2;
+    if (!level) level = MAC_ENCODE_LEVEL_NORMAL;
 
     while (dec->ape_frame_idx < dec->ape_info.total_frames) {
         uint32_t n_skip, buff_size, offset;
@@ -558,7 +557,7 @@ static bool mac_decoder_ape_working_sink(mac_decoder_t* dec, const uint8_t* ape,
     uint32_t total = 0;
     uint32_t pos = dec->ape_file_pos;
     uint16_t level = dec->ape_info.compression_level;
-    if (!level) level = E_APE_BUILDER_LEVEL_2;
+    if (!level) level = MAC_ENCODE_LEVEL_NORMAL;
 
     while (dec->ape_frame_idx < dec->ape_info.total_frames) {
         uint32_t n_skip, buff_size, offset;

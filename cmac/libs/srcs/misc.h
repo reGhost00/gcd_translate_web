@@ -248,14 +248,14 @@ uint32_t misc_crc32_update(uint32_t crc, const uint8_t* buf, size_t len);
 #pragma region ape_builder
 
 
-typedef enum _misc_ape_builder_levels : uint16_t {
-    E_APE_BUILDER_LEVEL_1 = 1000,
-    E_APE_BUILDER_LEVEL_2 = 2000,
-    E_APE_BUILDER_LEVEL_3 = 3000
-} misc_ape_builder_levels_e;
+// typedef enum _misc_ape_builder_levels : uint16_t {
+//     E_APE_BUILDER_LEVEL_1 = 1000,
+//     E_APE_BUILDER_LEVEL_2 = 2000,
+//     E_APE_BUILDER_LEVEL_3 = 3000
+// } misc_ape_builder_levels_e;
 
 typedef struct _misc_ape_builder_args {
-    misc_ape_builder_levels_e level;
+    mac_encode_levels_e level;
     uint16_t bits_per_sample;
     uint16_t channels;
     uint32_t sample_rate;

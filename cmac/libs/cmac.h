@@ -360,6 +360,14 @@ typedef struct _mac_data_source {
  * for accurate `final_frame_blocks`).
  */
 
+typedef enum _mac_encode_levels : uint16_t {
+    MAC_ENCODE_LEVEL_FAST = 1000,
+    MAC_ENCODE_LEVEL_NORMAL = 2000,
+    MAC_ENCODE_LEVEL_HIGH = 3000,
+    MAC_ENCODE_LEVEL_EXTRA = 4000,
+    MAC_ENCODE_LEVEL_INSANE = 5000,
+} mac_encode_levels_e; 
+
 typedef struct _mac_encoder_config {
     mac_wavefmt_t pcm_format;          /**< input PCM layout */
     uint32_t      samples_per_block;   /**< APE blocks per frame (e.g. 73728) */

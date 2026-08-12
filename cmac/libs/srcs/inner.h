@@ -1,5 +1,6 @@
 #pragma once
 #include "codec.h"
+#include "frames.h"
 #include "misc.h"
 
 #define MAC_LIKELY(expr)   __builtin_expect(!!(expr), 1)

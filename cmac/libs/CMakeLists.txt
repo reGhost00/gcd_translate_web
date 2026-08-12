@@ -1,3 +1,13 @@
+if (MAC_HAVE_SSE42_SUPPORT)
+    list(APPEND ARGS MAC_HAVE_SSE42_SUPPORT)
+    if(MAC_HAVE_AVX2_SUPPORT)
+        list(APPEND ARGS MAC_HAVE_AVX2_SUPPORT)
+        if(MAC_HAVE_AVX512_SUPPORT)
+            list(APPEND ARGS MAC_HAVE_AVX512_SUPPORT)
+        endif()
+    endif()
+endif()
+
 file(GLOB SRCS_LIBS "./srcs/*.c" "./comm/*.c")
 add_library(cmac ${SRCS_LIBS} ${SRCS_COMM})
 target_compile_definitions(cmac PRIVATE ${ARGS})

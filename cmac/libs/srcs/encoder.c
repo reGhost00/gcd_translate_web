@@ -1,7 +1,6 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "ape_frame.h"
 #include "cter.h"
 #include "inner.h"
 
@@ -68,7 +67,6 @@
 
 #define MAC_ENCODE_DEFAULT_ADPCM_BPS 4u
 #define MAC_ENCODE_DEFAULT_SAMPLES_PER_BLOCK 73728u
-#define MAC_ENCODE_DEFAULT_LEVEL 2000u
 #define DEF_ENCODE_BUFF_SIZE (1 << 16)
 // #define DEF_ENCODE_BUFF_SIZE_FINAL 32768u
 
@@ -112,7 +110,7 @@ typedef struct _mac_encoder {
 
     uint64_t    frames;        // PCM frames encoded
     mac_encoder_state_e state;
-    misc_ape_builder_levels_e compression_level;
+    mac_encode_levels_e compression_level;
     uint32_t    last_frame_blocks;
     atomic_uint_fast32_t ref;
 } mac_encoder_t;
@@ -126,7 +124,7 @@ static bool mac_encoder_ensure_ape_builder(mac_encoder_t* enc, mac_error_t** err
 {
     if (enc->ape_builder) return true;
     if (!enc->compression_level)
-        enc->compression_level = E_APE_BUILDER_LEVEL_2;
+        enc->compression_level = MAC_ENCODE_LEVEL_NORMAL;
     misc_ape_builder_args_t args = {
         .level = enc->compression_level,
         .bits_per_sample = enc->cfg.pcm_format.bits_per_sample,
@@ -157,7 +155,7 @@ static bool mac_encoder_append_pcm_frame(mac_encoder_t* enc, const uint8_t* pcm,
     if (!mac_encoder_ensure_ape_builder(enc, err)) return false;
 
     ch = enc->cfg.pcm_format.channels;
-    level = enc->compression_level ? enc->compression_level : MAC_ENCODE_DEFAULT_LEVEL;
+    level = enc->compression_level ? enc->compression_level : MAC_ENCODE_LEVEL_NORMAL;
     if (!mac_frame_encode((const int16_t*)pcm, pcm_samples, ch, level, &coded, &coded_bytes)) {
         mac_set_error_and_return(err, MAC_ERROR_INSUFFICIENT_MEMORY, false);
     }
@@ -717,7 +715,7 @@ static bool mac_encoder_process_emit_frame(mac_encoder_t* enc, const uint8_t* pc
     mac_return_error_if_fail(enc && pcm && ape && written && samples, err, MAC_ERROR_BAD_PARAMETER);
     uint8_t* frame = NULL;
     uint32_t frame_bytes = 0;
-    uint16_t level = enc->compression_level ? enc->compression_level : MAC_ENCODE_DEFAULT_LEVEL;
+    mac_encode_levels_e level = enc->compression_level ? enc->compression_level : MAC_ENCODE_LEVEL_NORMAL;
     if (MAC_UNLIKELY(!mac_frame_encode((const int16_t*)pcm, samples, enc->cfg.pcm_format.channels, level, &frame, &frame_bytes))) {
         mac_set_error_and_return(err, MAC_ERROR_ENCODER_FRAME, false);
     }
@@ -1193,7 +1191,7 @@ bool MAC_API mac_encoder_process_finish(mac_encoder_t* enc, const uint8_t* proce
     }
 
     misc_ape_builder_args_t args = {
-        .level = enc->compression_level ? enc->compression_level : E_APE_BUILDER_LEVEL_2,
+        .level = enc->compression_level ? enc->compression_level : MAC_ENCODE_LEVEL_NORMAL,
         .bits_per_sample = enc->cfg.pcm_format.bits_per_sample,
         .channels = (uint16_t)channels,
         .sample_rate = sample_rate,

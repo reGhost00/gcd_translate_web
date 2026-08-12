@@ -1,7 +1,7 @@
 /* Pure C MAC 3990 frame codec - independent of upstream. */
 #include <stdlib.h>
 #include <string.h>
-#include "ape_frame.h"
+
 #include "inner.h"
 
 #define TOP_VALUE (1u << 31)
@@ -31,7 +31,7 @@ uint32_t mac_frame_blocks_per_frame(uint16_t level)
 }
 
 /* ---------------- bit writer ---------------- */
-typedef struct {
+typedef struct _bit_writer {
     uint32_t *w;
     uint32_t cap;
     uint32_t bi;
@@ -195,7 +195,7 @@ static void bw_encode_value(bw_t *b, int64_t n_encode, uint32_t *nksum)
 }
 
 /* ---------------- bit reader ---------------- */
-typedef struct {
+typedef struct _bit_reader {
     const uint32_t *w;
     uint32_t words;
     uint32_t nbytes;
@@ -388,31 +388,31 @@ static void br_final(br_t *r)
 
 #pragma region predictor
 
-typedef struct {
+typedef struct _predictor_stage1 {
     int last;
-} stage1_t;
+} predictor_stage1_t;
 
-static int stage1_compress(stage1_t *s, int x)
+static int stage1_compress(predictor_stage1_t *s, int x)
 {
     int y = x - ((s->last * 31) >> 5);
     s->last = x;
     return y;
 }
 
-static int stage1_decompress(stage1_t *s, int y)
+static int stage1_decompress(predictor_stage1_t *s, int y)
 {
     s->last = y + ((s->last * 31) >> 5);
     return s->last;
 }
 
-typedef struct {
+typedef struct _predictor_roll {
     int *cur;
     int store[WIN + 16];
     int hist;
     int idx;
-} roll_t;
+} predictor_roll_t;
 
-static void roll_init(roll_t *r, int hist)
+static void roll_init(predictor_roll_t *r, int hist)
 {
     r->hist = hist;
     r->idx = 0;
@@ -420,20 +420,20 @@ static void roll_init(roll_t *r, int hist)
     r->cur = &r->store[hist];
 }
 
-static void roll_flush(roll_t *r)
+static void roll_flush(predictor_roll_t *r)
 {
     memset(r->store, 0, (size_t)(r->hist + 1) * sizeof(int));
     r->cur = &r->store[r->hist];
     r->idx = 0;
 }
 
-static void roll_do_roll(roll_t *r)
+static void roll_do_roll(predictor_roll_t *r)
 {
     memmove(&r->store[0], &r->cur[-r->hist], (size_t)r->hist * sizeof(int));
     r->cur = &r->store[r->hist];
 }
 
-static void roll_inc(roll_t *r)
+static void roll_inc(predictor_roll_t *r)
 {
     r->cur++;
     r->idx++;
@@ -444,7 +444,7 @@ static void roll_inc(roll_t *r)
 }
 
 /* NN filter limited to order 16/64 (NORMAL/HIGH) */
-typedef struct {
+typedef struct _predictor_nn {
     int order;
     int shift;
     int one;
@@ -454,7 +454,373 @@ typedef struct {
     short d_store[NN_WIN + 128];
     short *d_cur;
     int avg;
-} nn_t;
+} predictor_nn_t;
+
+static int nn_dot_scalar(const short *a, const int *m, int order)
+{
+    int sum = 0;
+    int i;
+    for (i = 0; i < order; i++) sum += (int)a[i] * m[i];
+    return sum;
+}
+
+static void nn_adapt_scalar(int *m, const short *d, int dir, int order)
+{
+    int i;
+    if (dir < 0) {
+        for (i = 0; i < order; i++) m[i] += d[i];
+    } else if (dir > 0) {
+        for (i = 0; i < order; i++) m[i] -= d[i];
+    }
+}
+#if defined(MAC_HAVE_SSE42_SUPPORT) || defined(MAC_HAVE_AVX2_SUPPORT) || defined(MAC_HAVE_AVX512_SUPPORT)
+
+/* All intrinsics are declared by <immintrin.h>; we keep it scoped inside the
+ * SIMD gate so non-SIMD builds don't pull this in. Each individual SIMD
+ * function below is wrapped in `__attribute__((target("...")))` so the
+ * relevant ISA flags are enabled **only** for that function — we never add
+ * -mavx512dq/-mavx512bw at file level (12th gen + Windows 11 trap, see
+ * /docs/bug-12th-gen-avx512.md: a plain-C loop in MD5Transform gets
+ * `vmovdqu8` (VBMI2) and SIGILLs on Alder Lake). The runtime dispatcher
+ * `misc_check_simd_type()` further guards against picking a path the host
+ * CPU can't actually execute. */
+#include <immintrin.h>
+
+typedef enum _misc_simd_type {
+    MISC_SIMD_TYPE_UNKNOWN,
+    MISC_SIMD_TYPE_NONE,
+    MISC_SIMD_TYPE_SSE,
+    MISC_SIMD_TYPE_AVX2,
+    MISC_SIMD_TYPE_AVX512,
+    MISC_SIMD_TYPE_CNT
+} misc_simd_type_e;
+
+static misc_simd_type_e misc_check_simd_type()
+{
+    static misc_simd_type_e type = MISC_SIMD_TYPE_UNKNOWN;
+    if (type)
+        return type;
+    __builtin_cpu_init();
+#ifdef MAC_HAVE_AVX512_SUPPORT
+    if (__builtin_cpu_supports("avx512vbmi2"))
+        type = MISC_SIMD_TYPE_AVX512;
+    else
+#endif // MAC_HAVE_AVX512_SUPPORT
+#ifdef MAC_HAVE_AVX2_SUPPORT
+    if (__builtin_cpu_supports("avx2"))
+        type = MISC_SIMD_TYPE_AVX2;
+    else
+#endif // MAC_HAVE_AVX2_SUPPORT
+#ifdef MAC_HAVE_SSE42_SUPPORT
+    if (__builtin_cpu_supports("sse4.2"))
+        type = MISC_SIMD_TYPE_SSE;
+    else
+#endif // MAC_HAVE_SSE42_SUPPORT
+        type = MISC_SIMD_TYPE_NONE;
+    return type;
+}
+
+#ifdef MAC_HAVE_SSE42_SUPPORT
+static int nn_dot_check_sse(const short *a, const int *m, int order);
+static void nn_adapt_check_sse(int *m, const short *d, int dir, int order);
+#ifdef MAC_HAVE_AVX2_SUPPORT
+static int nn_dot_check_avx2(const short *a, const int *m, int order);
+static void nn_adapt_check_avx2(int *m, const short *d, int dir, int order);
+#ifdef MAC_HAVE_AVX512_SUPPORT
+static int nn_dot_check_avx512(const short *a, const int *m, int order);
+static void nn_adapt_check_avx512(int *m, const short *d, int dir, int order);
+static typeof(&nn_dot_scalar) nn_dot_dispatch = nn_dot_check_avx512;
+static typeof(&nn_adapt_scalar) nn_adapt_dispatch = nn_adapt_check_avx512;
+#else // MAC_HAVE_AVX512_SUPPORT
+static typeof(&nn_dot_scalar) nn_dot_dispatch = nn_dot_check_avx2;
+static typeof(&nn_adapt_scalar) nn_adapt_dispatch = nn_adapt_check_avx2;
+#endif // MAC_HAVE_AVX512_SUPPORT
+#else // MAC_HAVE_AVX2_SUPPORT
+static typeof(&nn_dot_scalar) nn_dot_dispatch = nn_dot_check_sse;
+static typeof(&nn_adapt_scalar) nn_adapt_dispatch = nn_adapt_check_sse;
+#endif // MAC_HAVE_AVX2_SUPPORT
+#endif // MAC_HAVE_SSE42_SUPPORT
+#ifdef MAC_HAVE_SSE42_SUPPORT
+__attribute__((target("sse4.2")))
+static int nn_dot_sse(const short *a, const int *m, int order)
+{
+    /* SSE4.1/SSE4.2 dot product for short (a) x int (m) -> int.
+     * Each iteration consumes 8 short + 8 int. cmac only ever feeds order = 16 (NORMAL)
+     * or order = 64 (HIGH), so the tail (z..order) is at most a handful of scalar steps. */
+    __m128i sse_sum_lo = _mm_setzero_si128();
+    __m128i sse_sum_hi = _mm_setzero_si128();
+
+    int z = 0;
+    for (; z + 8 <= order; z += 8) {
+        /* 8 short -> sign-extend into 4+4 int32. */
+        __m128i sa = _mm_loadu_si128((const __m128i *)(const void *)(a + z));
+        __m128i a_lo = _mm_cvtepi16_epi32(sa);
+        __m128i a_hi = _mm_cvtepi16_epi32(_mm_srli_si128(sa, 8));
+        /* 8 int coefficients (unaligned ok). */
+        __m128i m_lo = _mm_loadu_si128((const __m128i *)(const void *)(m + z));
+        __m128i m_hi = _mm_loadu_si128((const __m128i *)(const void *)(m + z + 4));
+        sse_sum_lo = _mm_add_epi32(sse_sum_lo, _mm_mullo_epi32(a_lo, m_lo));
+        sse_sum_hi = _mm_add_epi32(sse_sum_hi, _mm_mullo_epi32(a_hi, m_hi));
+    }
+    /* Horizontal reduce lo+hi accumulators -> single int. */
+    __m128i s = _mm_add_epi32(sse_sum_lo, sse_sum_hi);
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 8));
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 4));
+    int sum = _mm_cvtsi128_si32(s);
+    /* Scalar tail (handles order mod 8). */
+    for (; z < order; z++) sum += (int)a[z] * m[z];
+    return sum;
+}
+
+__attribute__((target("sse4.2")))
+static void nn_adapt_sse(int *m, const short *d, int dir, int order)
+{
+    if (dir == 0) return;
+    /* dir < 0 -> m[i] += d[i];  dir > 0 -> m[i] -= d[i].
+     * We pick +1/-1 as the broadcast sign and always add to m. */
+    const __m128i sse_sign = _mm_set1_epi32((dir < 0) ? 1 : -1);
+
+    int z = 0;
+    for (; z + 8 <= order; z += 8) {
+        __m128i sd = _mm_loadu_si128((const __m128i *)(const void *)(d + z));
+        __m128i d_lo = _mm_cvtepi16_epi32(sd);
+        __m128i d_hi = _mm_cvtepi16_epi32(_mm_srli_si128(sd, 8));
+        d_lo = _mm_mullo_epi32(d_lo, sse_sign);
+        d_hi = _mm_mullo_epi32(d_hi, sse_sign);
+        __m128i m_lo = _mm_loadu_si128((const __m128i *)(void *)(m + z));
+        __m128i m_hi = _mm_loadu_si128((const __m128i *)(void *)(m + z + 4));
+        _mm_storeu_si128((__m128i *)(void *)(m + z),     _mm_add_epi32(m_lo, d_lo));
+        _mm_storeu_si128((__m128i *)(void *)(m + z + 4), _mm_add_epi32(m_hi, d_hi));
+    }
+    for (; z < order; z++) {
+        if (dir < 0) m[z] += d[z];
+        else         m[z] -= d[z];
+    }
+}
+
+static int nn_dot_check_sse(const short *a, const int *m, int order)
+{
+    misc_simd_type_e type = misc_check_simd_type();
+    if (MISC_SIMD_TYPE_SSE == type) {
+        nn_dot_dispatch = nn_dot_sse;
+        nn_adapt_dispatch = nn_adapt_sse;
+        return nn_dot_sse(a, m, order);
+    }
+    nn_dot_dispatch = nn_dot_scalar;
+    nn_adapt_dispatch = nn_adapt_scalar;
+    return nn_dot_scalar(a, m, order);
+}
+
+static void nn_adapt_check_sse(int *m, const short *d, int dir, int order)
+{
+    misc_simd_type_e type = misc_check_simd_type();
+    if (MISC_SIMD_TYPE_SSE == type) {
+        nn_dot_dispatch = nn_dot_sse;
+        nn_adapt_dispatch = nn_adapt_sse;
+        nn_adapt_sse(m, d, dir, order);
+        return;
+    }
+    nn_dot_dispatch = nn_dot_scalar;
+    nn_adapt_dispatch = nn_adapt_scalar;
+    nn_adapt_scalar(m, d, dir, order);
+}
+
+#ifdef MAC_HAVE_AVX2_SUPPORT
+
+__attribute__((target("avx2")))
+static int nn_dot_avx2(const short *a, const int *m, int order)
+{
+    /* AVX2 dot product for short (a) x int (m) -> int.
+     * Each iteration consumes 16 short + 16 int (one full __m256i of short
+     * split into two 8x int32 by sign extension). Two parallel accumulators
+     * help break dep chains on Skylake-X-class ports. */
+    __m256i avx_sum_lo = _mm256_setzero_si256();
+    __m256i avx_sum_hi = _mm256_setzero_si256();
+
+    int z = 0;
+    for (; z + 16 <= order; z += 16) {
+        __m256i va = _mm256_loadu_si256((const __m256i *)(const void *)(a + z));
+        /* 16 short sign-extended -> two __m256i of 8 int32 each. */
+        __m256i a_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(va));
+        __m256i a_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(va, 1));
+        __m256i vm_lo = _mm256_loadu_si256((const __m256i *)(const void *)(m + z));
+        __m256i vm_hi = _mm256_loadu_si256((const __m256i *)(const void *)(m + z + 8));
+        avx_sum_lo = _mm256_add_epi32(avx_sum_lo, _mm256_mullo_epi32(a_lo, vm_lo));
+        avx_sum_hi = _mm256_add_epi32(avx_sum_hi, _mm256_mullo_epi32(a_hi, vm_hi));
+    }
+    /* Combine lo+hi accumulators and reduce to single int via SSE collapse. */
+    __m256i sum256 = _mm256_add_epi32(avx_sum_lo, avx_sum_hi);
+    __m128i lo128 = _mm256_castsi256_si128(sum256);
+    __m128i hi128 = _mm256_extracti128_si256(sum256, 1);
+    __m128i s = _mm_add_epi32(lo128, hi128);
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 8));
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 4));
+    int sum = _mm_cvtsi128_si32(s);
+    for (; z < order; z++) sum += (int)a[z] * m[z];
+    return sum;
+}
+
+__attribute__((target("avx2")))
+static void nn_adapt_avx2(int *m, const short *d, int dir, int order)
+{
+    if (dir == 0) return;
+    const __m256i avx_sign = _mm256_set1_epi32((dir < 0) ? 1 : -1);
+
+    int z = 0;
+    for (; z + 16 <= order; z += 16) {
+        __m256i vd = _mm256_loadu_si256((const __m256i *)(const void *)(d + z));
+        __m256i d_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(vd));
+        __m256i d_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(vd, 1));
+        d_lo = _mm256_mullo_epi32(d_lo, avx_sign);
+        d_hi = _mm256_mullo_epi32(d_hi, avx_sign);
+        __m256i vm_lo = _mm256_loadu_si256((const __m256i *)(const void *)(m + z));
+        __m256i vm_hi = _mm256_loadu_si256((const __m256i *)(const void *)(m + z + 8));
+        _mm256_storeu_si256((__m256i *)(void *)(m + z),     _mm256_add_epi32(vm_lo, d_lo));
+        _mm256_storeu_si256((__m256i *)(void *)(m + z + 8), _mm256_add_epi32(vm_hi, d_hi));
+    }
+    for (; z < order; z++) {
+        if (dir < 0) m[z] += d[z];
+        else         m[z] -= d[z];
+    }
+}
+
+static int nn_dot_check_avx2(const short *a, const int *m, int order)
+{
+    misc_simd_type_e type = misc_check_simd_type();
+    if (MISC_SIMD_TYPE_AVX2 == type) {
+        nn_dot_dispatch = nn_dot_avx2;
+        nn_adapt_dispatch = nn_adapt_avx2;
+        return nn_dot_avx2(a, m, order);
+    }
+    return nn_dot_check_sse(a, m, order);
+}
+
+static void nn_adapt_check_avx2(int *m, const short *d, int dir, int order)
+{
+    misc_simd_type_e type = misc_check_simd_type();
+    if (MISC_SIMD_TYPE_AVX2 == type) {
+        nn_dot_dispatch = nn_dot_avx2;
+        nn_adapt_dispatch = nn_adapt_avx2;
+        nn_adapt_avx2(m, d, dir, order);
+        return;
+    }
+    nn_adapt_check_sse(m, d, dir, order);
+}
+
+#ifdef MAC_HAVE_AVX512_SUPPORT
+
+/* IMPORTANT: __attribute__((target)) lists ONLY avx512{f,dq,bw,vl}. VBMI/VBMI2
+ * are deliberately omitted so the auto-vectorizer inside this function never
+ * emits vmovdqu8 / vpcompressb — those crash on 12th-gen (Alder Lake) and on
+ * Cascade Lake / Zen4 anyway. Gating on avx512vbmi2 happens at runtime via
+ * `__builtin_cpu_supports("avx512vbmi2")` in misc_check_simd_type(); on the
+ * CPUs where this function actually runs we only ever see F+DQ+BW+VL. */
+__attribute__((target("avx512f,avx512dq,avx512bw,avx512vl")))
+static int nn_dot_avx512(const short *a, const int *m, int order)
+{
+    /* AVX-512F dot product for short (a) x int (m) -> int.
+     * Each iteration consumes 32 short + 32 int (one full __m512i of short
+     * split into two __m512i of 16 int32 by sign extension). */
+    __m512i avx_sum = _mm512_setzero_si512();
+
+    int z = 0;
+    for (; z + 32 <= order; z += 32) {
+        __m512i va = _mm512_loadu_si512((const void *)(a + z));
+        __m512i a_lo = _mm512_cvtepi16_epi32(_mm512_castsi512_si256(va));
+        __m512i a_hi = _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(va, 1));
+        __m512i vm_lo = _mm512_loadu_si512((const void *)(m + z));
+        __m512i vm_hi = _mm512_loadu_si512((const void *)(m + z + 16));
+        avx_sum = _mm512_add_epi32(avx_sum, _mm512_mullo_epi32(a_lo, vm_lo));
+        avx_sum = _mm512_add_epi32(avx_sum, _mm512_mullo_epi32(a_hi, vm_hi));
+    }
+    /* Manual reduction: 16 int32 -> 1 int without VBMI/IFMA. */
+    __m256i sum_lo = _mm512_castsi512_si256(avx_sum);
+    __m256i sum_hi = _mm512_extracti64x4_epi64(avx_sum, 1);
+    __m256i sum256 = _mm256_add_epi32(sum_lo, sum_hi);
+    __m128i lo128 = _mm256_castsi256_si128(sum256);
+    __m128i hi128 = _mm256_extracti128_si256(sum256, 1);
+    __m128i s = _mm_add_epi32(lo128, hi128);
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 8));
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 4));
+    int sum = _mm_cvtsi128_si32(s);
+    for (; z < order; z++) sum += (int)a[z] * m[z];
+    return sum;
+}
+
+__attribute__((target("avx512f,avx512dq,avx512bw,avx512vl")))
+static void nn_adapt_avx512(int *m, const short *d, int dir, int order)
+{
+    if (dir == 0) return;
+    const __m512i avx_sign = _mm512_set1_epi32((dir < 0) ? 1 : -1);
+
+    int z = 0;
+    for (; z + 32 <= order; z += 32) {
+        __m512i vd = _mm512_loadu_si512((const void *)(d + z));
+        __m512i d_lo = _mm512_cvtepi16_epi32(_mm512_castsi512_si256(vd));
+        __m512i d_hi = _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(vd, 1));
+        d_lo = _mm512_mullo_epi32(d_lo, avx_sign);
+        d_hi = _mm512_mullo_epi32(d_hi, avx_sign);
+        __m512i vm_lo = _mm512_loadu_si512((const void *)(m + z));
+        __m512i vm_hi = _mm512_loadu_si512((const void *)(m + z + 16));
+        _mm512_storeu_si512((void *)(m + z),     _mm512_add_epi32(vm_lo, d_lo));
+        _mm512_storeu_si512((void *)(m + z + 16), _mm512_add_epi32(vm_hi, d_hi));
+    }
+    for (; z < order; z++) {
+        if (dir < 0) m[z] += d[z];
+        else         m[z] -= d[z];
+    }
+}
+
+static int nn_dot_check_avx512(const short *a, const int *m, int order)
+{
+    misc_simd_type_e type = misc_check_simd_type();
+    if (MISC_SIMD_TYPE_AVX512 == type) {
+        nn_dot_dispatch = nn_dot_avx512;
+        nn_adapt_dispatch = nn_adapt_avx512;
+        return nn_dot_avx512(a, m, order);
+    }
+    return nn_dot_check_avx2(a, m, order);
+}
+
+static void nn_adapt_check_avx512(int *m, const short *d, int dir, int order)
+{
+    misc_simd_type_e type = misc_check_simd_type();
+    if (MISC_SIMD_TYPE_AVX512 == type) {
+        nn_dot_dispatch = nn_dot_avx512;
+        nn_adapt_dispatch = nn_adapt_avx512;
+        nn_adapt_avx512(m, d, dir, order);
+        return;
+    }
+    nn_adapt_check_avx2(m, d, dir, order);
+}
+
+#endif // MAC_HAVE_AVX512_SUPPORT
+#endif // MAC_HAVE_AVX2_SUPPORT
+#endif // MAC_HAVE_SSE42_SUPPORT
+
+static int nn_dot(const short *a, const int *m, int order)
+{
+    return nn_dot_dispatch(a, m, order);
+}
+
+static void nn_adapt(int *m, const short *d, int dir, int order)
+{
+    nn_adapt_dispatch(m, d, dir, order);
+}
+
+#else // defined(MAC_HAVE_SSE42_SUPPORT) || defined(MAC_HAVE_AVX2_SUPPORT) || defined(MAC_HAVE_AVX512_SUPPORT)
+
+static int nn_dot(const short *a, const int *m, int order)
+{
+    return nn_dot_scalar(a, m, order);
+}
+
+static void nn_adapt(int *m, const short *d, int dir, int order)
+{
+    nn_adapt_scalar(m, d, dir, order);
+}
+
+#endif // defined(MAC_HAVE_SSE42_SUPPORT) || defined(MAC_HAVE_AVX2_SUPPORT) || defined(MAC_HAVE_AVX512_SUPPORT)
 
 static short sat16(int v)
 {
@@ -463,7 +829,7 @@ static short sat16(int v)
     return (short)v;
 }
 
-static void nn_init(nn_t *n, int order, int shift)
+static void nn_init(predictor_nn_t *n, int order, int shift)
 {
     memset(n, 0, sizeof(*n));
     n->order = order;
@@ -473,7 +839,7 @@ static void nn_init(nn_t *n, int order, int shift)
     n->d_cur = &n->d_store[order];
 }
 
-static void nn_flush(nn_t *n)
+static void nn_flush(predictor_nn_t *n)
 {
     memset(n->M, 0, sizeof(n->M));
     memset(n->in_store, 0, sizeof(n->in_store));
@@ -483,7 +849,7 @@ static void nn_flush(nn_t *n)
     n->avg = 0;
 }
 
-static void nn_roll(nn_t *n)
+static void nn_roll(predictor_nn_t *n)
 {
     memmove(&n->in_store[0], &n->in_cur[-n->order], (size_t)n->order * sizeof(short));
     n->in_cur = &n->in_store[n->order];
@@ -491,32 +857,14 @@ static void nn_roll(nn_t *n)
     n->d_cur = &n->d_store[n->order];
 }
 
-static void nn_inc(nn_t *n)
+static void nn_inc(predictor_nn_t *n)
 {
     n->in_cur++;
     n->d_cur++;
     if (n->in_cur == &n->in_store[NN_WIN + n->order]) nn_roll(n);
 }
 
-static int nn_dot(const short *a, const int *m, int order)
-{
-    int sum = 0;
-    int i;
-    for (i = 0; i < order; i++) sum += (int)a[i] * m[i];
-    return sum;
-}
-
-static void nn_adapt(int *m, const short *d, int dir, int order)
-{
-    int i;
-    if (dir < 0) {
-        for (i = 0; i < order; i++) m[i] += d[i];
-    } else if (dir > 0) {
-        for (i = 0; i < order; i++) m[i] -= d[i];
-    }
-}
-
-static void nn_update_delta(nn_t *n, int value)
+static void nn_update_delta(predictor_nn_t *n, int value)
 {
     int absv = value < 0 ? -value : value;
     if (absv > n->avg * 3)
@@ -533,7 +881,7 @@ static void nn_update_delta(nn_t *n, int value)
     n->d_cur[-8] >>= 1;
 }
 
-static int nn_compress(nn_t *n, int in)
+static int nn_compress(predictor_nn_t *n, int in)
 {
     int dot = nn_dot(&n->in_cur[-n->order], n->M, n->order);
     int out = in - ((dot + n->one) >> n->shift);
@@ -544,7 +892,7 @@ static int nn_compress(nn_t *n, int in)
     return out;
 }
 
-static int nn_decompress(nn_t *n, int in)
+static int nn_decompress(predictor_nn_t *n, int in)
 {
     int dot = nn_dot(&n->in_cur[-n->order], n->M, n->order);
     int out = in + ((dot + n->one) >> n->shift);
@@ -556,23 +904,23 @@ static int nn_decompress(nn_t *n, int in)
 }
 
 typedef struct {
-    roll_t pred;
-    roll_t adapt;
-    stage1_t s1a;
-    stage1_t s1b;
+    predictor_roll_t pred;
+    predictor_roll_t adapt;
+    predictor_stage1_t s1a;
+    predictor_stage1_t s1b;
     int M[9];
     int MA[4];
     int MB[5];
-    roll_t predA;
-    roll_t predB;
-    roll_t adaptA;
-    roll_t adaptB;
+    predictor_roll_t predA;
+    predictor_roll_t predB;
+    predictor_roll_t adaptA;
+    predictor_roll_t adaptB;
     int lastA;
-    nn_t nn0;
+    predictor_nn_t nn0;
     int has_nn;
 } pred_t;
 
-static void pred_setup(pred_t *p, uint16_t level)
+static void pred_setup(pred_t *p, mac_encode_levels_e level)
 {
     memset(p, 0, sizeof(*p));
     roll_init(&p->pred, 10);
@@ -582,10 +930,10 @@ static void pred_setup(pred_t *p, uint16_t level)
     roll_init(&p->adaptA, 8);
     roll_init(&p->adaptB, 8);
     p->has_nn = 0;
-    if (level == MAC_LEVEL_NORMAL) {
+    if (level == MAC_ENCODE_LEVEL_NORMAL) {
         nn_init(&p->nn0, 16, 11);
         p->has_nn = 1;
-    } else if (level == MAC_LEVEL_HIGH) {
+    } else if (level == MAC_ENCODE_LEVEL_HIGH) {
         nn_init(&p->nn0, 64, 11);
         p->has_nn = 1;
     }
@@ -710,9 +1058,7 @@ static int pred_decompress(pred_t *p, int nA, int nB)
     return nResult;
 }
 
-static void prepare_xy(const int16_t *pcm, uint32_t n_blocks, uint16_t channels,
-                       int *X, int *Y, uint32_t size_max_blocks,
-                       uint32_t *out_crc, int *out_special)
+static void prepare_xy(const int16_t *pcm, uint32_t n_blocks, uint16_t channels, int *X, int *Y, uint32_t size_max_blocks, uint32_t *out_crc, int *out_special)
 {
     uint32_t nbytes = n_blocks * (uint32_t)channels * 2u;
     uint32_t crc = 0xFFFFFFFFu;
@@ -829,8 +1175,7 @@ static void br_free(br_t *r)
 }
 
 
-bool mac_frame_encode(const int16_t *pcm, uint32_t n_blocks, uint16_t channels,
-                      uint16_t compression_level, uint8_t **out, uint32_t *out_bytes)
+bool mac_frame_encode(const int16_t *pcm, uint32_t n_blocks, uint16_t channels, mac_encode_levels_e compression_level, uint8_t **out, uint32_t *out_bytes)
 {
     int *XY = NULL;
     int *X, *Y;
@@ -846,9 +1191,6 @@ bool mac_frame_encode(const int16_t *pcm, uint32_t n_blocks, uint16_t channels,
 
     if (!pcm || !out || !out_bytes || !n_blocks || (channels != 1 && channels != 2))
         return false;
-    if (compression_level != MAC_LEVEL_FAST && compression_level != MAC_LEVEL_NORMAL
-        && compression_level != MAC_LEVEL_HIGH)
-        compression_level = MAC_LEVEL_NORMAL;
 
     XY = (int *)mac_malloc((size_t)n_blocks * 2u * sizeof(int));
     if (!XY) return false;
@@ -966,13 +1308,12 @@ bool mac_frame_encode(const int16_t *pcm, uint32_t n_blocks, uint16_t channels,
     return true;
 }
 
-bool mac_frame_decode(const uint8_t *data, uint32_t data_bytes, uint32_t n_blocks,
-                      uint16_t channels, uint16_t compression_level, int16_t *out_pcm)
+bool mac_frame_decode(const uint8_t *data, uint32_t data_bytes, uint32_t n_blocks, uint16_t channels, uint16_t compression_level, int16_t *out_pcm)
 {
     return mac_frame_decode_skip(data, data_bytes, 0, n_blocks, channels, compression_level, out_pcm);
 }
 
-bool mac_frame_decode_skip(const uint8_t *data, uint32_t data_bytes, uint32_t n_skip_bytes, uint32_t n_blocks, uint16_t channels, uint16_t compression_level, int16_t *out_pcm)
+bool mac_frame_decode_skip(const uint8_t *data, uint32_t data_bytes, uint32_t n_skip_bytes, uint32_t n_blocks, uint16_t channels, mac_encode_levels_e compression_level, int16_t *out_pcm)
 {
     br_t br;
     pred_t px, py;
@@ -986,9 +1327,6 @@ bool mac_frame_decode_skip(const uint8_t *data, uint32_t data_bytes, uint32_t n_
 
     if (!data || !out_pcm || !n_blocks || !data_bytes || (channels != 1 && channels != 2))
         return false;
-    if (compression_level != MAC_LEVEL_FAST && compression_level != MAC_LEVEL_NORMAL
-        && compression_level != MAC_LEVEL_HIGH)
-        compression_level = MAC_LEVEL_NORMAL;
 
     /* Construct a single contiguous bitarray view for this frame.
      * The first n_skip_bytes bytes of `data` are the cross-frame leftover

@@ -4,7 +4,6 @@
 
 #include "inner.h"
 #include "adpcm-lib.h"
-#include "ape_format.h"
 #include "cter.h"
 
 #pragma region wave
@@ -727,9 +726,6 @@ void mac_ape_info_free(mac_ape_info_t* info)
     if (MAC_UNLIKELY(!info)) return;
     mac_free(info->seek_table);
 }
-
-uint8_t* mac_misc_ape_barr_data(const c_byte_array_t* a) { return a->data; }
-uint32_t mac_misc_ape_barr_size(const c_byte_array_t* a) { return a->len; }
 
 #pragma endregion // ape_parse
 
