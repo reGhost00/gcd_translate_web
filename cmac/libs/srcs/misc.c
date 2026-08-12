@@ -296,7 +296,7 @@ void MAC_API mac_misc_log(mac_log_level_e level, const char* format, ...)
     va_end(args);
 }
 
-void mac_error_print_and_free(mac_error_t* err) {
+void MAC_API mac_error_print_and_free(mac_error_t* err) {
     if (!err) return;
     def_logger.handler(MAC_LOG_LEVEL_ERROR, err->message, def_logger.usd);
     mac_error_free(err);
@@ -387,7 +387,7 @@ void mac_error_propagate(mac_error_t** dst, mac_error_t* src)
     *dst = src;
 }
 
-void mac_error_free(mac_error_t* err)
+void MAC_API mac_error_free(mac_error_t* err)
 {
     if (!err) return;
     if (err->message)
@@ -396,14 +396,6 @@ void mac_error_free(mac_error_t* err)
 }
 
 #pragma endregion // error
-#pragma region log
-
-#pragma endregion // log
-#pragma region utf8cover
-#ifdef _WIN32
-
-#endif
-#pragma endregion // utf8cover
 #pragma region orchestrator
 #define DEF_ORCH_WORKER_MIN_CNT 6u
 #define DEF_ORCH_WORKER_MAX_CNT 64u

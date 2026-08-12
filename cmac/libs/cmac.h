@@ -205,7 +205,7 @@ typedef struct _mac_error {
  *
  * \param err pointer returned by a cmac call, or `NULL` (no-op).
  */
-void mac_error_free(mac_error_t* err);
+void MAC_API mac_error_free(mac_error_t* err);
 
 /**
  * Log the error through the active log handler at `ERROR` level, then
@@ -214,7 +214,7 @@ void mac_error_free(mac_error_t* err);
  *
  * \param err pointer returned by a failed cmac call (must not be NULL).
  */
-void mac_error_print_and_free(mac_error_t* err);
+void MAC_API mac_error_print_and_free(mac_error_t* err);
 
 
 #pragma endregion // misc_error
@@ -619,6 +619,30 @@ bool MAC_API mac_decoder_get_frames(mac_decoder_t* dec, uint64_t* frames, mac_er
  * \return true on success / recoverable `NEED_MORE`.
  */
 bool MAC_API mac_decoder_submit_frames(mac_decoder_t* dec, uint8_t** blob, const uint8_t** pcm, uint32_t* bytes, mac_error_t** err);
+/**
+ * Finalize decoding and either peek at the produced PCM size
+ * (`output == NULL`) or take ownership of the PCM buffer (`output`
+ * non-NULL; library returns a buffer the caller must release with
+ * `mac_misc_free`).
+ *
+ * For push mode, the tail data is supplied as `blob` with `*bytes`
+ * valid bytes. **The buffer must already contain zeroed prefix bytes
+ * matching the previously-consumed count, and the new tail moved to
+ * the buffer base**; see `tools/convert.{push,pull,process}.c`
+ * for the canonical pattern. The library does **not** copy or cache
+ * the input — it reads the user's buffer in place and pads with the
+ * already-zeroed prefix.
+ *
+ * For push-pull mode, `blob`/`bytes` are ignored and the library
+ * drives `src->read()` to EOF.
+ *
+ * Two call patterns are conventional:
+ *   1. `mac_decoder_submit_finish(dec, blob, &n, NULL, &err)` to query total
+ *      PCM byte count (returned via `n`).
+ *   2. `mac_decoder_submit_finish(dec, NULL, &n, &pcm, &err)` to steal the
+ *      PCM; `pcm` is now owned by the caller.
+ */
+bool MAC_API mac_decoder_submit_finish(mac_decoder_t* dec, const uint8_t* blob, uint32_t* bytes, uint8_t** output, mac_error_t** err);
 
 /**
  * Streaming decode into a caller-owned PCM buffer, **dual format**:
@@ -670,30 +694,32 @@ bool MAC_API mac_decoder_process_frames(mac_decoder_t* dec, uint8_t** ape, uint3
  */
 bool MAC_API mac_decoder_process_finish(mac_decoder_t* dec, uint8_t** ape, uint32_t in_size, uint8_t* pcm, uint32_t* out_size, mac_error_t** err);
 
+
 /**
- * Finalize decoding and either peek at the produced PCM size
- * (`output == NULL`) or take ownership of the PCM buffer (`output`
- * non-NULL; library returns a buffer the caller must release with
- * `mac_misc_free`).
+ * Playback-oriented decode (push-pull source only).
  *
- * For push mode, the tail data is supplied as `blob` with `*bytes`
- * valid bytes. **The buffer must already contain zeroed prefix bytes
- * matching the previously-consumed count, and the new tail moved to
- * the buffer base**; see `tools/convert.{push,pull,process}.c`
- * for the canonical pattern. The library does **not** copy or cache
- * the input — it reads the user's buffer in place and pads with the
- * already-zeroed prefix.
+ * Requires `mac_decoder_new_with_source`. First successful call parses the
+ * container header (same as process prepare), enters PLAYBACK state, and
+ * installs `dec` internal read handlers. Mutually exclusive with
+ * submit/finish and process once PLAYBACK is entered (`mac_decoder_reset`
+ * returns to PREPARE).
  *
- * For push-pull mode, `blob`/`bytes` are ignored and the library
- * drives `src->read()` to EOF.
- *
- * Two call patterns are conventional:
- *   1. `mac_decoder_submit_finish(dec, blob, &n, NULL, &err)` to query total
- *      PCM byte count (returned via `n`).
- *   2. `mac_decoder_submit_finish(dec, NULL, &n, &pcm, &err)` to steal the
- *      PCM; `pcm` is now owned by the caller.
+ * \param[out]    output  interleaved PCM
+ * \param[in,out] frames  in: frames requested; out: frames actually written
+ *                        (may be short on EOF; 0 means EOF with no data)
  */
-bool MAC_API mac_decoder_submit_finish(mac_decoder_t* dec, const uint8_t* blob, uint32_t* bytes, uint8_t** output, mac_error_t** err);
+bool MAC_API mac_decoder_read_frames_f32(mac_decoder_t* dec, float* output, uint64_t* frames, mac_error_t** err);
+bool MAC_API mac_decoder_read_frames_s16(mac_decoder_t* dec, int16_t* output, uint64_t* frames, mac_error_t** err);
+
+/**
+ * Seek to absolute PCM frame index (0-based). Returns the previous cursor.
+ * Requires PLAYBACK (auto-entered via header parse) and `src->seek`.
+ * Uses the container seek table when present; otherwise rewinds and discards.
+ */
+uint64_t MAC_API mac_decoder_seek_to_frame(mac_decoder_t* dec, uint64_t frames, mac_error_t** err);
+
+/** PCM frames already delivered to the caller (playback cursor). */
+uint64_t MAC_API mac_decoder_get_prev_frame(mac_decoder_t* dec, mac_error_t** err);
 
 /**
  * Discard every cached state (PCM output, APE window, internal

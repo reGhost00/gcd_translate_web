@@ -55,13 +55,10 @@ endif()
 
 option(MAC_BUILD_WITH_TESTS "build encode/decode tests" ON)
 option(MAC_BUILD_WITH_PLAYER "build player demo" ON)
-option(MAC_BUILD_WITH_PLAYER_PROCESS "build player demo with process mode" ON)
+option(MAC_BUILD_WITH_PLAYER_PLAYBACK "build player demo with playback API backend" ON)
+option(MAC_BUILD_WITH_PLAYER_PROCESS "build player demo with process mode" OFF)
 option(MAC_BUILD_WITH_PLAYER_PUSH "build player demo with push mode" OFF)
 option(MAC_BUILD_WITH_PLAYER_PUSH_PULL "build player demo with push-pull mode" OFF)
-
-set(MAC_BUILD_WITH_PLAYER_PROCESS OFF)
-set(MAC_BUILD_WITH_PLAYER_PUSH OFF)
-set(MAC_BUILD_WITH_PLAYER_PUSH_PULL OFF)
 
 if(WIN32)
     set(ARGS WIN32_LEAN_AND_MEAN NOMINMAX)

@@ -42,6 +42,47 @@
 
 
 #pragma region extra_decoders
+#pragma region extra_decoders_ape
+static ma_result ma_decoding_backend_init__ape(void* usd, ma_read_proc onRead, ma_seek_proc onSeek, ma_tell_proc onTell, void* cbUsd, const ma_decoding_backend_config* config, const ma_allocation_callbacks* alloc, ma_data_source** backend)
+{
+    (void)usd;
+    fu_custom_decoder_ape_t* ape = ma_malloc(sizeof(fu_custom_decoder_ape_t), alloc);
+    ma_result res = fu_decoder_ape_init(onRead, onSeek, onTell, config, alloc, ape, cbUsd);
+    if (!res) {
+        *backend = ape;
+        return MA_SUCCESS;
+    }
+    ma_free(ape, alloc);
+    return res;
+}
+
+static ma_result ma_decoding_backend_init_file__ape(void* usd, const char* path, const ma_decoding_backend_config* config, const ma_allocation_callbacks* alloc, ma_data_source** backend)
+{
+    (void)usd;
+    fu_custom_decoder_ape_t* ape = ma_malloc(sizeof(fu_custom_decoder_ape_t), alloc);
+    ma_result res = fu_decoder_ape_init_file(path, config, alloc, ape);
+    if (!res) {
+        *backend = ape;
+        return MA_SUCCESS;
+    }
+    ma_free(ape, alloc);
+    return res;
+}
+
+static void ma_decoding_backend_uninit__ape(void* usd, ma_data_source* backend, const ma_allocation_callbacks* alloc)
+{
+    (void)usd;
+    fu_decoder_ape_uninit((fu_custom_decoder_ape_t*)backend, alloc);
+    ma_free(backend, alloc);
+}
+
+static ma_decoding_backend_vtable def_ma_decoding_backend_vtable_ape = {
+    .onInit = ma_decoding_backend_init__ape,
+    .onInitFile = ma_decoding_backend_init_file__ape,
+    .onUninit = ma_decoding_backend_uninit__ape
+};
+
+#pragma  // extra_decoders_ape
 #pragma region extra_decoders_opus
 static ma_result ma_decoding_backend_init__opus(void* usd, ma_read_proc onRead, ma_seek_proc onSeek, ma_tell_proc onTell, void* cbUsd, const ma_decoding_backend_config* config, const ma_allocation_callbacks* alloc, ma_data_source** backend)
 {
@@ -82,7 +123,7 @@ static ma_decoding_backend_vtable def_ma_decoding_backend_vtable_opus = {
     .onUninit = ma_decoding_backend_uninit__opus
 };
 
-#pragma endregion
+#pragma endregion // extra_decoders_opus
 #pragma region extra_decoders_vorbis
 static ma_result ma_decoding_backend_init__vorbis(void* usd, ma_read_proc onRead, ma_seek_proc onSeek, ma_tell_proc onTell, void* cbUsd, const ma_decoding_backend_config* config, const ma_allocation_callbacks* alloc, ma_data_source** backend)
 {
@@ -122,7 +163,7 @@ static ma_decoding_backend_vtable def_ma_decoding_backend_vtable_vorbis = {
     .onInitFile = ma_decoding_backend_init_file__vorbis,
     .onUninit = ma_decoding_backend_uninit__vorbis
 };
-#pragma endregion
+#pragma endregion // extra_decoders_vorbis
 #pragma region extra_decoders_wavpack
 static ma_result ma_decoding_backend_init__wavpack(void* usd, ma_read_proc onRead, ma_seek_proc onSeek, ma_tell_proc onTell, void* cbUsd, const ma_decoding_backend_config* config, const ma_allocation_callbacks* alloc, ma_data_source** backend)
 {
@@ -162,133 +203,8 @@ static ma_decoding_backend_vtable def_ma_decoding_backend_vtable_wavpack = {
     .onInitFile = ma_decoding_backend_init_file__wavpack,
     .onUninit = ma_decoding_backend_uninit__wavpack
 };
-#pragma endregion
-#pragma region extra_decoders_ape
-#if defined(MAC_BUILD_WITH_PLAYER_PUSH)
-static ma_result ma_decoding_backend_init__ape(void* usd, ma_read_proc onRead, ma_seek_proc onSeek, ma_tell_proc onTell, void* cbUsd, const ma_decoding_backend_config* config, const ma_allocation_callbacks* alloc, ma_data_source** backend)
-{
-    (void)usd;
-    fu_custom_decoder_ape_push_t* ape = (fu_custom_decoder_ape_push_t*)ma_malloc(sizeof(fu_custom_decoder_ape_push_t), alloc);
-    ma_result res = fu_decoder_ape_push_init(onRead, onSeek, onTell, config, alloc, ape, cbUsd);
-    if (!res) {
-        *backend = ape;
-        return MA_SUCCESS;
-    }
-    ma_free(ape, alloc);
-    return res;
-}
-
-static ma_result ma_decoding_backend_init_file__ape(void* usd, const char* path, const ma_decoding_backend_config* config, const ma_allocation_callbacks* alloc, ma_data_source** backend)
-{
-    (void)usd;
-    fu_custom_decoder_ape_push_t* ape = (fu_custom_decoder_ape_push_t*)ma_malloc(sizeof(fu_custom_decoder_ape_push_t), alloc);
-    ma_result res = fu_decoder_ape_push_init_file(path, config, alloc, ape);
-    if (!res) {
-        *backend = ape;
-        return MA_SUCCESS;
-    }
-    ma_free(ape, alloc);
-    return res;
-}
-
-static void ma_decoding_backend_uninit__ape(void* usd, ma_data_source* backend, const ma_allocation_callbacks* alloc)
-{
-    (void)usd;
-    fu_decoder_ape_push_uninit((fu_custom_decoder_ape_push_t*)backend, alloc);
-    ma_free(backend, alloc);
-}
-#elif defined(MAC_BUILD_WITH_PLAYER_PUSH_PULL)
-static ma_result ma_decoding_backend_init__ape(void* usd, ma_read_proc onRead, ma_seek_proc onSeek, ma_tell_proc onTell, void* cbUsd, const ma_decoding_backend_config* config, const ma_allocation_callbacks* alloc, ma_data_source** backend)
-{
-    (void)usd;
-    fu_custom_decoder_ape_pull_t* ape = (fu_custom_decoder_ape_pull_t*)ma_malloc(sizeof(fu_custom_decoder_ape_pull_t), alloc);
-    ma_result res = fu_decoder_ape_pull_init(onRead, onSeek, onTell, config, alloc, ape, cbUsd);
-    if (!res) {
-        *backend = ape;
-        return MA_SUCCESS;
-    }
-    ma_free(ape, alloc);
-    return res;
-}
-
-static ma_result ma_decoding_backend_init_file__ape(void* usd, const char* path, const ma_decoding_backend_config* config, const ma_allocation_callbacks* alloc, ma_data_source** backend)
-{
-    (void)usd;
-    fu_custom_decoder_ape_pull_t* ape = (fu_custom_decoder_ape_pull_t*)ma_malloc(sizeof(fu_custom_decoder_ape_pull_t), alloc);
-    ma_result res = fu_decoder_ape_pull_init_file(path, config, alloc, ape);
-    if (!res) {
-        *backend = ape;
-        return MA_SUCCESS;
-    }
-    ma_free(ape, alloc);
-    return res;
-}
-
-static void ma_decoding_backend_uninit__ape(void* usd, ma_data_source* backend, const ma_allocation_callbacks* alloc)
-{
-    (void)usd;
-    fu_decoder_ape_pull_uninit((fu_custom_decoder_ape_pull_t*)backend, alloc);
-    ma_free(backend, alloc);
-}
-#elif defined(MAC_BUILD_WITH_PLAYER_PROCESS)
-static ma_result ma_decoding_backend_init__ape(void* usd, ma_read_proc onRead, ma_seek_proc onSeek, ma_tell_proc onTell, void* cbUsd, const ma_decoding_backend_config* config, const ma_allocation_callbacks* alloc, ma_data_source** backend)
-{
-    (void)usd;
-    fu_custom_decoder_ape_t* ape = (fu_custom_decoder_ape_t*)ma_malloc(sizeof(fu_custom_decoder_ape_t), alloc);
-    ma_result res = fu_decoder_ape_init(onRead, onSeek, onTell, config, alloc, ape, cbUsd);
-    if (!res) {
-        *backend = ape;
-        return MA_SUCCESS;
-    }
-    ma_free(ape, alloc);
-    return res;
-}
-
-static ma_result ma_decoding_backend_init_file__ape(void* usd, const char* path, const ma_decoding_backend_config* config, const ma_allocation_callbacks* alloc, ma_data_source** backend)
-{
-    (void)usd;
-    fu_custom_decoder_ape_t* ape = (fu_custom_decoder_ape_t*)ma_malloc(sizeof(fu_custom_decoder_ape_t), alloc);
-    ma_result res = fu_decoder_ape_init_file(path, config, alloc, ape);
-    if (!res) {
-        *backend = ape;
-        return MA_SUCCESS;
-    }
-    ma_free(ape, alloc);
-    return res;
-}
-
-static void ma_decoding_backend_uninit__ape(void* usd, ma_data_source* backend, const ma_allocation_callbacks* alloc)
-{
-    (void)usd;
-    fu_decoder_ape_uninit((fu_custom_decoder_ape_t*)backend, alloc);
-    ma_free(backend, alloc);
-}
-#else
-static ma_result ma_decoding_backend_init__ape(void* usd, ma_read_proc onRead, ma_seek_proc onSeek, ma_tell_proc onTell, void* cbUsd, const ma_decoding_backend_config* config, const ma_allocation_callbacks* alloc, ma_data_source** backend)
-{
-    (void)usd; (void)onRead; (void)onSeek; (void)onTell; (void)cbUsd; (void)config; (void)alloc; (void)backend;
-    return MA_NO_BACKEND;
-}
-
-static ma_result ma_decoding_backend_init_file__ape(void* usd, const char* path, const ma_decoding_backend_config* config, const ma_allocation_callbacks* alloc, ma_data_source** backend)
-{
-    (void)usd; (void)path; (void)config; (void)alloc; (void)backend;
-    return MA_NO_BACKEND;
-}
-
-static void ma_decoding_backend_uninit__ape(void* usd, ma_data_source* backend, const ma_allocation_callbacks* alloc)
-{
-    (void)usd; (void)backend; (void)alloc;
-}
-#endif
-
-static ma_decoding_backend_vtable def_ma_decoding_backend_vtable_ape = {
-    .onInit = ma_decoding_backend_init__ape,
-    .onInitFile = ma_decoding_backend_init_file__ape,
-    .onUninit = ma_decoding_backend_uninit__ape
-};
-#pragma endregion
-#pragma endregion
+#pragma endregion // extra_decoders_wavpack
+#pragma endregion // extra_decoders
 #pragma region misc
 
 typedef struct _general_payload {

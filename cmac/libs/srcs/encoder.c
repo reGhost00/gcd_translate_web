@@ -349,7 +349,7 @@ static bool mac_encoder_submit_done(mac_encoder_t* enc, uint8_t** unused1, const
  * Only this function appends to `enc->sink` and advances
  * `enc->frames`. */
 static bool mac_encoder_push_submit_blocks_working(mac_encoder_t* enc, uint8_t** pcm, const uint8_t** blob, uint32_t* bytes, mac_error_t** err) {
-    mac_return_val_if_true(!enc->state || E_ENCODER_STATE_PROCESS == enc->state, false);
+    mac_return_val_if_true(!enc->state || E_ENCODER_STATE_WORKING < enc->state, false);
     mac_return_error_if_fail(pcm && *bytes, err, MAC_ERROR_BAD_PARAMETER);
     uint32_t align = enc->cfg.pcm_format.block_align;
     if (MAC_UNLIKELY(!align))
@@ -415,7 +415,7 @@ static bool mac_encoder_push_finish(mac_encoder_t* enc, const uint8_t* blob, uin
      * normal WORKING path; the remaining < 1 frame tail is then
      * emitted as a short final APE frame whose real sample count is
      * recorded in `nFinalFrameBlocks`. */
-    mac_return_val_if_true(E_ENCODER_STATE_PROCESS == enc->state, false);
+    mac_return_val_if_true(E_ENCODER_STATE_WORKING < enc->state, false);
     if (E_ENCODER_STATE_DONE != enc->state && blob && bytes && *bytes) {
         uint8_t* curr = (uint8_t*)blob;
         uint32_t available = *bytes;
@@ -1112,7 +1112,7 @@ bool MAC_API mac_encoder_get_format(mac_encoder_t* enc, mac_wavefmt_t* wfe, mac_
 bool MAC_API mac_encoder_submit_frames(mac_encoder_t* enc, uint8_t** pcm, const uint8_t** blob, uint32_t* bytes, mac_error_t** err)
 {
     mac_return_error_if_fail(enc && bytes, err, MAC_ERROR_BAD_PARAMETER);
-    mac_return_error_if_true(E_ENCODER_STATE_PROCESS == enc->state, err, MAC_ERROR_INVALID_OPERATION);
+    mac_return_error_if_true(E_ENCODER_STATE_WORKING < enc->state, err, MAC_ERROR_INVALID_OPERATION);
 
     return enc->handle.submit(enc, pcm, blob, bytes, err);
 }
@@ -1129,7 +1129,7 @@ bool MAC_API mac_encoder_submit_frames(mac_encoder_t* enc, uint8_t** pcm, const 
 bool MAC_API mac_encoder_submit_finish(mac_encoder_t* enc, const uint8_t* blob, uint32_t* bytes, uint8_t** output, mac_error_t** err)
 {
     mac_return_error_if_fail(enc && bytes, err, MAC_ERROR_BAD_PARAMETER);
-    mac_return_error_if_true(E_ENCODER_STATE_PROCESS == enc->state, err, MAC_ERROR_INVALID_OPERATION);
+    mac_return_error_if_true(E_ENCODER_STATE_WORKING < enc->state, err, MAC_ERROR_INVALID_OPERATION);
     if (enc->pull)
         return mac_encoder_pull_finish(enc, bytes, output, err);
     return mac_encoder_push_finish(enc, blob, bytes, output, err);

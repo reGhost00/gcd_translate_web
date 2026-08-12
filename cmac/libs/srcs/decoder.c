@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "ape_frame.h"
+#include "cmac.h"
 #include "cter.h"
 #include "inner.h"
 #include "misc.h"
@@ -15,21 +16,21 @@
 #define mac_set_error(err, code)                   do { mac_error_init((err), MAC_ERROR_DOMAIN_DECODE, code, __func__); } while (0)
 
 #define DEF_DECODE_BUFF_SIZE (1 << 16) // 32768u
-// #define DEF_DECODE_BUFF_SIZE 8192u
+#define DEF_DECODE_PLAYBACK_CHUNK_SIZE 4096u
+#define DEF_DECODE_PLAYBACK_SEEK_SIZE 8192u
+
+#define container_of(ptr, type, member) ({ \
+   const typeof( ((type *)0)->member ) *__mptr = (ptr); \
+   (type *)( (char *)__mptr - offsetof(type,member) );})
 
 typedef enum _mac_decoder_state {
     E_DECODER_STATE_PREPARE,
     E_DECODER_STATE_WORKING,
     E_DECODER_STATE_PROCESS,
+    E_DECODER_STATE_PLAYBACK,
     E_DECODER_STATE_DONE,
     // E_DECODER_STATE_ERROR
 } mac_decoder_state_e;
-
-// typedef enum _mac_decoder_api_mode {
-//     E_DECODER_API_MODE_NONE,
-//     E_DECODER_API_MODE_BATCH,
-//     E_DECODER_API_MODE_PROCESS
-// } mac_decoder_api_mode_e;
 
 typedef struct _mac_decoder_pull {
     mac_data_source_t src;
@@ -38,6 +39,17 @@ typedef struct _mac_decoder_pull {
     uint32_t prev;
     void* usd;
 } mac_decoder_pull_t;
+
+typedef struct _mac_decoder_playback {
+    mac_decoder_pull_t core;
+    pfn_mac_notify close;
+    uint8_t* padding;
+    uint32_t alloc, read, write;
+
+    // uint8_t*  pcm_pending;     /* s16 未交付残段（上一 container block 多余部分） */
+    uint64_t  cursor;      /* 已交付给调用方的 PCM 帧数 */
+    // uint32_t  pcm_cap, pcm_r, pcm_w;    /* byte cursors in pcm_pending */
+} mac_decoder_playback_t;
 
 typedef struct _wave_info {
     mac_wavefmt_t storage_format;    // fmt chunk 解析得到的"存储层"格式（block_align/bits/avg_rate 取 ADPCM 值；format 字段被强制写为 PCM，与 storage_tag 不一致，慎用 format 字段判类型）
@@ -48,13 +60,18 @@ typedef struct _wave_info {
     uint16_t samples_per_block;      // fmt+26 处每个 ADPCM block 含多少 PCM 帧（IMA ADPCM 通常 505，或 505*N）
 } wave_info_t;
 
-/* submit/finish 模式与 process 模式共用同一函数指针槽（互斥分派）：
- *  - 解码实例创建/重置后 handle.submit = 对应模式的 prepare（push 或 pull）；
- *  - process 模式首次调用后在 handle.process 写入 process working，
- *    与 submit 分派互斥（状态机 PREPARE→PROCESS 保证）。 */
+/* submit/finish、process、playback 共用 handle（互斥分派）：
+ *  - 创建/重置后 handle.submit = 对应 prepare（push 或 pull）；
+ *  - process 首次成功后 handle.process = working；
+ *  - playback 首次 read_frames 成功后 handle.play.s16/f32 = core，
+ *    与 submit/process 互斥（状态机 PREPARE→PROCESS|PLAYBACK）。 */
 typedef union _mac_decode_handle {
-    typeof(&mac_decoder_submit_frames) submit;  /* submit + finish 时用这个，解码实例刚创建时也是这个 */
+    typeof(&mac_decoder_submit_frames) submit;
     typeof(&mac_decoder_process_frames) process;
+    struct {
+        typeof(&mac_decoder_read_frames_s16) s16;
+        typeof(&mac_decoder_read_frames_f32) f32;
+    } play;
 } mac_decode_handle_u;
 
 typedef struct _mac_decoder {
@@ -123,9 +140,6 @@ static bool ape_decoder_try_parse_header(const uint8_t* data, uint64_t bytes, wa
     return true;
 }
 #pragma endregion // decoder_bits_reader
-
-// todo
-
 //
 // Unwrap a self-contained APE frame (8-byte header + payload) into
 // `out` as raw ADPCM block bytes. Returns false on truncated input or
@@ -715,7 +729,7 @@ static bool mac_decoder_submit_done_window_size(const mac_decoder_t* dec, uint32
 
 static bool mac_decoder_push_finish(mac_decoder_t* dec, const uint8_t* blob, uint32_t* bytes, uint8_t** output, mac_error_t** err)
 {
-    mac_return_val_if_true(E_DECODER_STATE_PROCESS == dec->state, false);
+    mac_return_val_if_true(E_DECODER_STATE_WORKING < dec->state, false);
     if (E_DECODER_STATE_DONE != dec->state && blob && bytes && *bytes) {
         if (!dec->state) {
             if (MAC_UNLIKELY(!mac_decoder_ensure_ape_parsed(dec, blob, *bytes, err)))
@@ -907,7 +921,6 @@ static bool mac_decoder_pull_finish(mac_decoder_t* dec, uint32_t* bytes, uint8_t
     mac_decoder_reset_core(dec);
     return true;
 }
-
 
 #pragma endregion // decoder_submit_pull
 #pragma endregion // decoder_submit
@@ -1257,6 +1270,299 @@ static bool mac_decoder_pull_process_frames_prepare(mac_decoder_t* dec, uint8_t*
     return true;
 }
 #pragma endregion // decoder_process
+#pragma region decoder_playback
+
+static bool mac_decoder_read_frames_core_s16(mac_decoder_t* dec, int16_t* output, uint64_t* frames, mac_error_t** err);
+static bool mac_decoder_read_frames_core_f32(mac_decoder_t* dec, float* output, uint64_t* frames, mac_error_t** err);
+
+static void mac_decoder_playback_destroy(void* usd) {
+    mac_decoder_playback_t* pb = (mac_decoder_playback_t*)container_of(usd, mac_decoder_pull_t, usd);
+    pb->close(pb->core.usd);
+    mac_free(pb->padding);
+}
+
+static mac_decoder_playback_t* mac_decoder_playback_of(mac_decoder_t* dec)
+{
+    return (mac_decoder_playback_t*)dec->pull;
+}
+
+/* Upgrade pull → playback（core 为首成员，dec->pull 仍指向同一块）。 */
+static bool mac_decoder_playback_prepare(mac_decoder_t* dec, mac_error_t** err)
+{
+    mac_return_val_if_fail(dec && dec->pull, false);
+    if (MAC_LIKELY(!dec->state && mac_decoder_pull_process_frames_prepare(dec, NULL, 0, NULL, NULL, err))) {
+        mac_decoder_playback_t* pb = mac_realloc(dec->pull, sizeof(mac_decoder_playback_t));
+        pb->close = pb->core.src.close;
+        pb->core.src.close = mac_decoder_playback_destroy;
+        pb->padding = mac_malloc(DEF_DECODE_BUFF_SIZE);
+        pb->alloc = DEF_DECODE_BUFF_SIZE;
+        pb->read = 0;
+        pb->write = 0;
+        // memset((uint8_t*)pb + sizeof(mac_decoder_pull_t), 0, sizeof(mac_decoder_playback_t) - sizeof(mac_decoder_pull_t));
+        dec->handle.play.s16 = mac_decoder_read_frames_core_s16;
+        dec->handle.play.f32 = mac_decoder_read_frames_core_f32;
+        dec->state = E_DECODER_STATE_PLAYBACK;
+        dec->pull = &pb->core;
+        return true;
+    }
+    return false;
+}
+
+static bool mac_decoder_playback_refill(mac_decoder_t* dec, mac_error_t** err)
+{
+    mac_print_func();
+    mac_return_val_if_true(E_DECODER_STATE_PLAYBACK > dec->state, false);
+    mac_decoder_playback_t* pb = (mac_decoder_playback_t*)dec->pull;// mac_decoder_playback_of(dec);
+    if (pb->read == pb->write)
+        pb->read = pb->write = 0;
+
+    while (true) {
+        uint32_t available = misc_maxu(pb->alloc - pb->write, 0);
+        if (!available) {
+            uint32_t alloc = pb->alloc + DEF_DECODE_BUFF_SIZE;
+            uint8_t* nb = mac_realloc(pb->padding, alloc);
+            mac_return_error_if_fail(nb, err, MAC_ERROR_INSUFFICIENT_MEMORY);
+            pb->padding = nb;
+            pb->alloc = alloc;
+            continue;
+        }
+        
+        mac_error_t* e = NULL;
+        uint32_t produced = available;
+        if (MAC_LIKELY(mac_decoder_pull_process_frames_working(dec, NULL, 0, pb->padding + pb->write, &produced, &e))) {
+            pb->write += produced;
+            return true;
+        }
+        if (e && MAC_NEED_MORE_SPACE == e->code) {
+            uint32_t alloc = misc_maxu(pb->alloc + DEF_DECODE_BUFF_SIZE, produced);
+            uint8_t* nb = mac_realloc(pb->padding, alloc);
+            mac_return_error_if_fail(nb, err, MAC_ERROR_INSUFFICIENT_MEMORY);
+            pb->padding = nb;
+            pb->alloc = alloc;
+            continue;
+        }
+        if (e)
+            mac_error_propagate(err, e);
+        else
+            mac_set_error(err, MAC_ERROR_OPERATION_FAILED);
+        return false;
+    }
+}
+
+/* 从 pending 交付至多 want 帧 s16；不改 cursor。返回是否仍可继续（pending 或源未尽）。 */
+static bool mac_decoder_playback_deliver_s16(mac_decoder_t* dec, int16_t* output, uint64_t want, uint64_t* got_out, mac_error_t** err)
+{
+    mac_decoder_playback_t* pb = mac_decoder_playback_of(dec);
+    uint32_t ch = dec->wave.pcm_format.channels;
+    mac_return_error_if_fail(ch, err, MAC_ERROR_INVALID_OPERATION);
+    uint32_t bpf = ch * 2u;
+    uint64_t got = 0;
+
+    while (got < want) {
+        uint32_t avail = (pb->write - pb->read) / bpf;
+        if (avail) {
+            uint64_t take = want - got;
+            if (take > avail)
+                take = avail;
+            memcpy(output + got * ch, pb->padding + pb->read, (size_t)take * bpf);
+            pb->read += (uint32_t)(take * bpf);
+            if (pb->read == pb->write) {
+                pb->read =pb->write = 0;
+            }
+            got += take;
+            continue;
+        }
+        if (MAC_UNLIKELY(!mac_decoder_playback_refill(dec, err))) {
+            *got_out = got;
+            return got > 0;
+        }
+        if (pb->read == pb->write)
+            break;
+    }
+    *got_out = got;
+    return true;
+}
+
+static bool mac_decoder_read_frames_core_s16(mac_decoder_t* dec, int16_t* output, uint64_t* frames, mac_error_t** err)
+{
+    mac_return_error_if_fail(dec && output && frames && *frames, err, MAC_ERROR_BAD_PARAMETER);
+    uint64_t got = 0;
+    bool ok = mac_decoder_playback_deliver_s16(dec, output, *frames, &got, err);
+    mac_decoder_playback_of(dec)->cursor += got;
+    *frames = got;
+    return ok;
+}
+
+static bool mac_decoder_read_frames_core_f32(mac_decoder_t* dec, float* output, uint64_t* frames, mac_error_t** err)
+{
+    mac_return_error_if_fail(dec && output && frames && *frames, err, MAC_ERROR_BAD_PARAMETER);
+    uint32_t ch = dec->wave.pcm_format.channels;
+    mac_return_error_if_fail(ch && ch <= 8u, err, MAC_ERROR_INVALID_OPERATION);
+
+    uint64_t want = *frames;
+    uint64_t got = 0;
+    int16_t tmp[DEF_DECODE_PLAYBACK_CHUNK_SIZE * 8u];
+
+    while (got < want) {
+        uint64_t n = want - got;
+        if (n > DEF_DECODE_PLAYBACK_CHUNK_SIZE)
+            n = DEF_DECODE_PLAYBACK_CHUNK_SIZE;
+        uint64_t nr = 0;
+        if (MAC_UNLIKELY(!mac_decoder_playback_deliver_s16(dec, tmp, n, &nr, err))) {
+            if (nr)
+                mac_misc_wave_s16_to_f32(tmp, output + got * ch, nr, ch);
+            got += nr;
+            mac_decoder_playback_of(dec)->cursor += got;
+            *frames = got;
+            return got > 0;
+        }
+        if (!nr)
+            break;
+        mac_misc_wave_s16_to_f32(tmp, output + got * ch, nr, ch);
+        got += nr;
+    }
+    mac_decoder_playback_of(dec)->cursor += got;
+    *frames = got;
+    return true;
+}
+
+static uint64_t mac_decoder_seek_legacy(mac_decoder_t* dec, uint64_t frames, mac_error_t** err) {
+/* 无 seek table：倒回文件头后线性丢弃（APEF/退化路径） */
+    mac_decoder_playback_t* pb = mac_decoder_playback_of(dec);
+    if (0 > dec->pull->src.seek(0, MAC_FILE_SEEK_SET, dec->pull->usd)) {
+        mac_set_error_and_return(err, MAC_ERROR_OPERATION_FAILED, pb->cursor);
+    }
+    
+    uint64_t prev = pb->cursor;
+    pb->cursor = 0;
+    // dec->frames = 0;
+    dec->ape_file_pos = 0;
+    dec->ape_frame_idx = 0;
+    if (frames > dec->wave.total_pcm_frames)
+        frames = dec->wave.total_pcm_frames;
+
+    /* 丢弃 frames 个 PCM */
+    while (pb->cursor < frames) {
+        uint64_t need = frames - pb->cursor;
+        if (need > DEF_DECODE_PLAYBACK_SEEK_SIZE)
+            need = DEF_DECODE_PLAYBACK_SEEK_SIZE;
+        /* 用 pending 路径：refill 后推进 r */
+        if (!mac_decoder_playback_refill(dec, err))
+            break;
+        uint32_t ch = dec->wave.pcm_format.channels;
+        if (!ch)
+            break;
+        uint32_t bpf = ch * 2u;
+        uint32_t avail = (pb->write - pb->read) / bpf;
+        if (!avail)
+            break;
+        uint32_t take = (uint32_t)need;
+        if (take > avail)
+            take = avail;
+        pb->read += take * bpf;
+        if (pb->read == pb->write) {
+            pb->read = pb->write = 0;
+        }
+        pb->cursor += take;
+        dec->frames = pb->cursor;
+    }
+    return prev;
+}
+
+static uint64_t mac_decoder_seek_normal(mac_decoder_t* dec, uint64_t frames, mac_error_t** err) {
+    mac_decoder_playback_t* pb = mac_decoder_playback_of(dec);
+    uint64_t total = dec->wave.total_pcm_frames;
+    uint32_t bpf = misc_maxu(dec->ape_info.blocks_per_frame, 1u);
+    uint64_t prev = pb->cursor;
+    uint32_t ape_idx = 0, skip_pcm = 0;
+    if (frames >= total)
+        ape_idx = dec->ape_info.total_frames;
+    else if (dec->ape_info.total_frames <= 1u)
+        skip_pcm = (uint32_t)frames;
+    else {
+        uint64_t last_start = (uint64_t)(dec->ape_info.total_frames - 1u) * bpf;
+        if (frames < last_start) {
+            ape_idx = (uint32_t)(frames / bpf);
+            skip_pcm = (uint32_t)(frames % bpf);
+        }
+        else {
+            ape_idx = dec->ape_info.total_frames - 1u;
+            skip_pcm = (uint32_t)(frames - last_start);
+        }
+    }
+
+    if (ape_idx >= dec->ape_info.total_frames) {
+        /* EOF 位置 */
+        uint32_t off = 0, len = 0;
+        if (dec->ape_info.total_frames && mac_decoder_frame_span(&dec->ape_info, dec->ape_info.total_frames - 1u, &off, &len)) {
+            int64_t end = (int64_t)off + (int64_t)len;
+            if (0 > dec->pull->src.seek((uint64_t)end, MAC_FILE_SEEK_SET, dec->pull->usd)) {
+                mac_set_error_and_return(err, MAC_ERROR_OPERATION_FAILED, prev);
+            }
+            dec->ape_file_pos = (uint32_t)end;
+        }
+        dec->ape_frame_idx = dec->ape_info.total_frames;
+        dec->frames = total;
+        pb->cursor = total;
+        return prev;
+    }
+
+    uint32_t off = 0, flen = 0;
+    if (MAC_UNLIKELY(!mac_decoder_frame_span(&dec->ape_info, ape_idx, &off, &flen))) {
+        mac_set_error(err, MAC_ERROR_INVALID_OPERATION);
+        return prev;
+    }
+    uint32_t n_skip = mac_decoder_seek_reminder_for(&dec->ape_info, ape_idx);
+    if (n_skip) {
+        if (off < n_skip || dec->pull->src.seek(off - n_skip, MAC_FILE_SEEK_SET, dec->pull->usd) < 0) {
+            mac_set_error(err, MAC_ERROR_OPERATION_FAILED);
+            return prev;
+        }
+        int64_t rd = dec->pull->src.read(dec->ape_leftover, n_skip, dec->pull->usd);
+        if (rd != (int64_t)n_skip) {
+            mac_set_error(err, MAC_ERROR_OPERATION_FAILED);
+            return prev;
+        }
+        dec->ape_leftover_bytes = n_skip;
+    }
+    if (dec->pull->src.seek(off, MAC_FILE_SEEK_SET, dec->pull->usd) < 0) {
+        mac_set_error(err, MAC_ERROR_OPERATION_FAILED);
+        return prev;
+    }
+    dec->ape_file_pos = off;
+    dec->ape_frame_idx = ape_idx;
+    dec->frames = (uint64_t)ape_idx * bpf;
+    if (ape_idx + 1u == dec->ape_info.total_frames && dec->ape_info.total_frames > 1u)
+        dec->frames = (uint64_t)(dec->ape_info.total_frames - 1u) * bpf;
+
+    pb->cursor = dec->frames;
+    if (skip_pcm) {
+        while ((pb->write - pb->read) / (dec->wave.pcm_format.channels * 2u) < skip_pcm) {
+            if (!mac_decoder_playback_refill(dec, err))
+                break;
+            if (pb->read == pb->write)
+                break;
+        }
+        uint32_t ch = dec->wave.pcm_format.channels;
+        uint32_t sbpf = ch * 2u;
+        uint32_t avail = (pb->write - pb->read) / sbpf;
+        uint32_t take = skip_pcm < avail ? skip_pcm : avail;
+        pb->read += take * sbpf;
+        if (pb->read == pb->write) {
+            pb->read = pb->write = 0;
+        }
+        pb->cursor += take;
+        dec->frames = pb->cursor;
+    }
+    else
+        pb->cursor = frames;
+    /* 精确对齐目标（若 skip 未凑满则停在可达处） */
+    if (pb->cursor >= frames)
+        pb->cursor = frames;
+    dec->frames = pb->cursor;
+    return prev;
+}
+#pragma endregion // decoder_playback
 
 static void mac_decoder_pull_free(mac_decoder_pull_t* pull)
 {
@@ -1320,7 +1626,7 @@ out:
 
 #pragma endregion // decoder_init
 #pragma endregion // decoder_private
-
+#pragma region decoder_codec
 void MAC_API mac_decoder_free(mac_decoder_t* dec)
 {
     if (MAC_UNLIKELY(!dec)) return;
@@ -1378,7 +1684,7 @@ mac_decoder_t* MAC_API mac_decoder_new()
 bool MAC_API mac_decoder_submit_frames(mac_decoder_t* dec, uint8_t** blob, const uint8_t** pcm, uint32_t* bytes, mac_error_t** err)
 {
     mac_return_error_if_fail(dec && bytes, err, MAC_ERROR_BAD_PARAMETER);
-    mac_return_error_if_true(E_DECODER_STATE_PROCESS == dec->state, err, MAC_ERROR_INVALID_OPERATION);
+    mac_return_error_if_true(E_DECODER_STATE_WORKING < dec->state, err, MAC_ERROR_INVALID_OPERATION);
 
     return dec->handle.submit(dec, blob, pcm, bytes, err);
 }
@@ -1387,12 +1693,7 @@ bool MAC_API mac_decoder_get_format(mac_decoder_t* dec, mac_wavefmt_t* wfe, mac_
 {
     mac_return_error_if_fail(dec && wfe, err, MAC_ERROR_BAD_PARAMETER);
     mac_return_error_if_fail(dec->state, err, MAC_ERROR_INVALID_OPERATION);
-    // if (E_DECODER_STATE_DONE != dec->state
-    //     && E_DECODER_STATE_PROCESS != dec->state
-    //     || !dec->wave.pcm_format.channels || !dec->wave.pcm_format.samples_per_sec
-    //     || !dec->wave.pcm_format.block_align) {
-    //     mac_set_error_and_return(err, MAC_ERROR_INVALID_OPERATION, false);
-    // }
+
     memcpy(wfe, &dec->wave.pcm_format, sizeof(mac_wavefmt_t));
     return true;
 }
@@ -1401,9 +1702,7 @@ bool MAC_API mac_decoder_get_frames(mac_decoder_t* dec, uint64_t* frames, mac_er
 {
     mac_return_error_if_fail(dec && frames, err, MAC_ERROR_BAD_PARAMETER);
     mac_return_error_if_fail(dec->state, err, MAC_ERROR_INVALID_OPERATION);
-    // if (E_DECODER_STATE_DONE != dec->state) {
-    //     mac_set_error_and_return(err, MAC_ERROR_INVALID_OPERATION, false);
-    // }
+
     *frames = dec->wave.total_pcm_frames;
     return true;
 }
@@ -1426,7 +1725,7 @@ bool MAC_API mac_decoder_get_frames(mac_decoder_t* dec, uint64_t* frames, mac_er
 bool MAC_API mac_decoder_submit_finish(mac_decoder_t* dec, const uint8_t* blob, uint32_t* bytes, uint8_t** output, mac_error_t** err)
 {
     mac_return_error_if_fail(dec && bytes, err, MAC_ERROR_BAD_PARAMETER);
-    mac_return_error_if_true(E_DECODER_STATE_PROCESS == dec->state, err, MAC_ERROR_INVALID_OPERATION);
+    mac_return_error_if_true(E_DECODER_STATE_WORKING < dec->state, err, MAC_ERROR_INVALID_OPERATION);
     if (dec->pull)
         return mac_decoder_pull_finish(dec, bytes, output, err);
     return mac_decoder_push_finish(dec, blob, bytes, output, err);
@@ -1448,6 +1747,7 @@ bool MAC_API mac_decoder_process_frames(mac_decoder_t* dec, uint8_t** ape, uint3
             return mac_decoder_pull_process_frames_prepare(dec, ape, in_size, pcm, out_size, err);
         return mac_decoder_push_process_frames_prepare(dec, ape, in_size, pcm, out_size, err);
     }
+    /* 仅 PROCESS；PLAYBACK/WORKING/DONE 与 process 互斥 */
     mac_return_error_if_true(E_DECODER_STATE_PROCESS != dec->state, err, MAC_ERROR_INVALID_OPERATION);
     return dec->handle.process(dec, ape, in_size, pcm, out_size, err);
 }
@@ -1455,7 +1755,7 @@ bool MAC_API mac_decoder_process_frames(mac_decoder_t* dec, uint8_t** ape, uint3
 bool MAC_API mac_decoder_process_finish(mac_decoder_t* dec, uint8_t** ape, uint32_t in_size, uint8_t* pcm, uint32_t* out_size, mac_error_t** err)
 {
     mac_return_error_if_fail(dec, err, MAC_ERROR_BAD_PARAMETER);
-    mac_return_error_if_true(dec->state && E_DECODER_STATE_PROCESS != dec->state, err, MAC_ERROR_INVALID_OPERATION);
+    mac_return_error_if_true(dec->state && E_DECODER_STATE_PROCESS > dec->state, err, MAC_ERROR_INVALID_OPERATION);
 
     if (MAC_LIKELY(mac_decoder_process_frames(dec, ape, in_size, pcm, out_size, err))) {
         mac_decoder_reset_core(dec);
@@ -1468,18 +1768,92 @@ bool MAC_API mac_decoder_process_finish(mac_decoder_t* dec, uint8_t** ape, uint3
     }
     return false;
 }
+#pragma endregion // decoder_codec
+#pragma region decoder_playback
 
+/*
+ * 解码出指定 PCM 帧数据（playback 面）。
+ * `frames`：in 希望帧数；out 实际帧数（短读/EOF 时 < 请求；0 表示 EOF）。
+ * 首次调用：拉模式解析头 → 进入 PLAYBACK，挂上 handle.play.*。
+ */
+bool MAC_API mac_decoder_read_frames_f32(mac_decoder_t* dec, float* output, uint64_t* frames, mac_error_t** err)
+{
+    mac_return_error_if_fail(dec && output && frames, err, MAC_ERROR_BAD_PARAMETER);
+    mac_return_error_if_fail(dec->pull, err, MAC_ERROR_INVALID_OPERATION);
+    mac_return_error_if_true(dec->state && E_DECODER_STATE_PLAYBACK > dec->state, err, MAC_ERROR_INVALID_OPERATION);
 
+    if (E_DECODER_STATE_PLAYBACK != dec->state) {
+        if (MAC_UNLIKELY(!mac_decoder_playback_prepare(dec, err)))
+            return false;
+    }
+    mac_return_error_if_true(!(*frames), err, MAC_ERROR_BAD_PARAMETER);
+    return dec->handle.play.f32(dec, output, frames, err);
+}
+
+bool MAC_API mac_decoder_read_frames_s16(mac_decoder_t* dec, int16_t* output, uint64_t* frames, mac_error_t** err)
+{
+    mac_return_error_if_fail(dec && output && frames, err, MAC_ERROR_BAD_PARAMETER);
+    mac_return_error_if_fail(dec->pull, err, MAC_ERROR_INVALID_OPERATION);
+    mac_return_error_if_true(dec->state && E_DECODER_STATE_PLAYBACK > dec->state, err, MAC_ERROR_INVALID_OPERATION);
+
+    if (E_DECODER_STATE_PLAYBACK != dec->state) {
+        if (MAC_UNLIKELY(!mac_decoder_playback_prepare(dec, err)))
+            return false;
+    }
+    mac_return_error_if_true(!(*frames), err, MAC_ERROR_BAD_PARAMETER);
+    return dec->handle.play.s16(dec, output, frames, err);
+}
+
+uint64_t MAC_API mac_decoder_seek_to_frame(mac_decoder_t* dec, uint64_t frames, mac_error_t** err)
+{
+    mac_return_error_if_fail(dec && dec->pull, err, MAC_ERROR_BAD_PARAMETER);
+    mac_return_error_if_true(dec->state && E_DECODER_STATE_PLAYBACK > dec->state, err, MAC_ERROR_INVALID_OPERATION);
+    if (!(dec->state || mac_decoder_playback_prepare(dec, err)))
+        return 0;
+
+    mac_decoder_playback_t* pb = mac_decoder_playback_of(dec);
+    if (MAC_UNLIKELY(!dec->pull->src.seek)) {
+        mac_set_error_and_return(err, MAC_ERROR_INVALID_OPERATION, pb->cursor);
+    }
+
+    pb->read = pb->write = 0;
+    dec->pull->prev = 0;
+    dec->ape_leftover_bytes = 0;
+    memset(dec->ape_leftover, 0, sizeof(dec->ape_leftover));
+    if (MAC_LIKELY(dec->ape_info.total_frames && dec->ape_info.seek_table64))
+        return mac_decoder_seek_normal(dec, frames, err);
+    return mac_decoder_seek_legacy(dec, frames, err);
+
+}
+
+uint64_t MAC_API mac_decoder_get_prev_frame(mac_decoder_t* dec, mac_error_t** err)
+{
+    if (MAC_UNLIKELY(!dec || !dec->pull)) {
+        mac_set_error(err, MAC_ERROR_BAD_PARAMETER);
+        return 0;
+    }
+    if (E_DECODER_STATE_PLAYBACK != dec->state) {
+        mac_set_error(err, MAC_ERROR_INVALID_OPERATION);
+        return 0;
+    }
+    return mac_decoder_playback_of(dec)->cursor;
+}
+
+#pragma endregion decoder_playback
 void MAC_API mac_decoder_reset(mac_decoder_t* dec) {
     if (MAC_UNLIKELY(!dec)) return;
     mac_free(c_byte_array_steal(dec->sink, NULL));
-    mac_decoder_reset_core(dec);
     if (dec->pull) {
+        if (E_DECODER_STATE_PLAYBACK == dec->state) {
+            mac_decoder_playback_t* pb = (mac_decoder_playback_t*)dec->pull;
+            pb->cursor = pb->read = pb->write = 0;
+        }
         dec->pull->prev = 0;
         dec->handle.submit = mac_decoder_pull_submit_blocks_prepare;
     }
     else
         dec->handle.submit = mac_decoder_push_submit_blocks_prepare;
+    mac_decoder_reset_core(dec);
 }
 
 #pragma endregion // decoder
