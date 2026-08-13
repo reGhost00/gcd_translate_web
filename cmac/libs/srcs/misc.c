@@ -8,9 +8,69 @@
 #include "cter.h"
 #include "misc.h"
 #include "cmac.h"
+
 #pragma region platform_specific
 #ifdef _WIN32
+#pragma region vfs
 #include <windows.h>
+
+static int64_t mac_vfs_source_read(uint8_t* buff, uint64_t bytes, void* usd) {
+    mac_vfs_source_t* src = usd;
+}
+
+static int64_t mac_vfs_source_seek(uint64_t offset, mac_file_seek_e whence, void* usd) {
+    mac_vfs_source_t* src = usd;
+}
+
+static int64_t mac_vfs_source_query(void* usd) {
+    mac_vfs_source_t* src = usd;
+
+}
+
+static void mac_vfs_source_close(void* usd) {
+    mac_vfs_source_t* src = usd;
+    CloseHandle(src->hwnd);
+    src->hwnd = INVALID_HANDLE_VALUE;
+}
+
+void mac_vfs_source_destroy(mac_vfs_source_t* src) {
+    if (MAC_UNLIKELY(!src)) return;
+    mac_free(src->wpath);
+    memset(src, 0, sizeof(mac_vfs_source_t));
+}
+
+bool mac_vfs_source_init(mac_vfs_source_t* src, const char* path) {
+    mac_return_val_if_fail(src && path, false);
+    src->wpath = misc_utf8_to_utf16(path, &src->wlen);
+    if (MAC_UNLIKELY(!src->wpath)) return false;
+    src->hwnd = CreateFileW(src->wpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (MAC_LIKELY(INVALID_HANDLE_VALUE != src->hwnd)) {
+        static const mac_data_source_t defs = {
+            .read = mac_vfs_source_read,
+            .seek = mac_vfs_source_seek,
+            .query = mac_vfs_source_query,
+            .close = mac_vfs_source_close
+        };
+        memcpy(&src->core, &defs, sizeof(mac_data_source_t));
+        return true;
+    }
+    mac_free(src->wpath);
+    return false;
+}
+
+bool mac_vfs_source_clone(mac_vfs_source_t* dst, const mac_vfs_source_t* src) {
+    HANDLE hwnd = CreateFileW(src->wpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (MAC_LIKELY(INVALID_HANDLE_VALUE != hwnd)) {
+        memcpy(dst, src, sizeof(mac_vfs_source_t));
+        dst->wpath = mac_malloc0(src->wlen + 1);
+        memcpy(dst->wpath, src->wpath, src->wlen);
+        dst->hwnd = hwnd;
+        return true;
+    }
+    return false;
+}
+
+#pragma endregion // vfs
 wchar_t* misc_utf8_to_utf16(const char* utf8, uint32_t* len)
 {
     if (!utf8)
@@ -39,6 +99,8 @@ char* misc_utf16_to_utf8(const wchar_t* utf16, uint32_t* len)
     return str;
 }
 #else // _WIN32
+#pragma region vfs
+#pragma endregion // vfs
 void pf_sleep_milliseconds(uint32_t ms) {
     struct timespec ts = {
         .tv_sec = (time_t)(ms / 1000u),
@@ -396,6 +458,98 @@ void MAC_API mac_error_free(mac_error_t* err)
 }
 
 #pragma endregion // error
+
+#pragma region misc_cancellable
+/**
+ * \name Thread-safe cancellation flag for long-running cmac operations.
+ *
+ * `mac_cancellable_t` is a small ref-counted flag the worker threads
+ * poll between coarse work units (between APE frames, between
+ * segment jobs, before issuing an IO call). One thread creates the
+ * cancellable, hands a borrowed ref to the operation, and either:
+ *
+ *  - calls `mac_cancellable_cancel()` from any other thread (SIGINT
+ *    handler, UI thread, watchdog) — safe, just sets an atomic flag;
+ *  - calls `mac_cancellable_set_error_if_cancelled()` once the
+ *    operation observes the flag and decides to bail out.
+ *
+ * The flag is sticky: once cancelled, it stays set until
+ * `mac_cancellable_reset()` flips it back. Reusing a single
+ * cancellable across two operations is fine — the second one will
+ * see the cancelled state until reset. In concurrent scenarios
+ * with multiple workers polling the same cancellable, prefer
+ * allocating a fresh cancellable per operation rather than reset-
+ * sharing, to avoid races with the previous operation's tail.
+ *
+ * Per-sample polling (e.g. inside `nn_compress`) is not supported:
+ * the NN hot path has neither the room nor the semantic justification
+ * for atomic checks. Cancel happens at frame/segment/IO boundaries.
+ */
+typedef struct _mac_cancellable {
+    atomic_uint_least32_t ref;          /* 1..N */
+    atomic_uint_least32_t cancelled;    /* 0 or 1 */
+} mac_cancellable_t;
+
+mac_cancellable_t* MAC_API mac_cancellable_new(void)
+{
+    mac_cancellable_t* c = (mac_cancellable_t*)mac_malloc(sizeof(*c));
+    if (!c) return NULL;
+    atomic_init(&c->ref, 1u);
+    atomic_init(&c->cancelled, 0u);
+    return c;
+}
+
+mac_cancellable_t* MAC_API mac_cancellable_ref(mac_cancellable_t* c)
+{
+    if (!c) return NULL;
+    atomic_fetch_add_explicit(&c->ref, 1u, memory_order_relaxed);
+    return c;
+}
+
+void MAC_API mac_cancellable_unref(mac_cancellable_t* c)
+{
+    if (!c) return;
+    if (atomic_fetch_sub_explicit(&c->ref, 1u, memory_order_acq_rel) == 1u)
+        mac_free(c);
+}
+
+void MAC_API mac_cancellable_free(mac_cancellable_t* c)
+{
+    mac_cancellable_unref(c);
+}
+
+void MAC_API mac_cancellable_cancel(mac_cancellable_t* c)
+{
+    if (!c) return;
+    atomic_store_explicit(&c->cancelled, 1u, memory_order_release);
+}
+
+bool MAC_API mac_cancellable_is_cancelled(const mac_cancellable_t* c)
+{
+    if (!c) return false;
+    return atomic_load_explicit(&c->cancelled, memory_order_acquire) != 0u;
+}
+
+void MAC_API mac_cancellable_reset(mac_cancellable_t* c)
+{
+    if (!c) return;
+    atomic_store_explicit(&c->cancelled, 0u, memory_order_release);
+}
+
+bool MAC_API mac_cancellable_set_error_if_cancelled(mac_cancellable_t* c,
+                                                    mac_error_t** err)
+{
+    if (!c) return false;
+    if (atomic_load_explicit(&c->cancelled, memory_order_acquire) != 0u) {
+        mac_error_init(err, MAC_ERROR_DOMAIN_GLOBAL,
+                       MAC_ERROR_CANCELLED,
+                       "operation cancelled");
+        return true;
+    }
+    return false;
+}
+
+#pragma endregion // misc_cancellable
 #pragma region orchestrator
 #define DEF_ORCH_WORKER_MIN_CNT 6u
 #define DEF_ORCH_WORKER_MAX_CNT 64u
@@ -424,18 +578,6 @@ typedef struct _misc_orchestrator {
     atomic_uint_fast32_t state; // misc_orchestrator_state_e
     atomic_uint_fast32_t ref;
 } misc_orchestrator_t;
-
-static uint32_t misc_orch_get_hardware_concurrency()
-{
-#ifdef _WIN32
-    SYSTEM_INFO sysinfo;
-    GetSystemInfo(&sysinfo);
-    return misc_clampu((uint32_t)sysinfo.dwNumberOfProcessors, DEF_ORCH_WORKER_MIN_CNT, DEF_ORCH_WORKER_MAX_CNT);
-#else // _WIN32
-    long cnt = sysconf(_SC_NPROCESSORS_ONLN);
-    return misc_clampu((uint32_t)cnt, DEF_ORCH_WORKER_MIN_CNT, DEF_ORCH_WORKER_MAX_CNT);
-#endif // _WIN32
-}
 
 static void* misc_orchestrator_task(void* args)
 {
@@ -512,7 +654,7 @@ misc_orchestrator_t* misc_orchestrator_new(uint32_t cnt)
 {
     misc_orchestrator_t* orch = mac_new0(misc_orchestrator_t);
     if (!cnt)
-        orch->cnt = misc_orch_get_hardware_concurrency();
+        orch->cnt = misc_get_hardware_concurrency();
     else
         orch->cnt = misc_clampu(cnt, DEF_ORCH_WORKER_MIN_CNT, DEF_ORCH_WORKER_MAX_CNT);
     pthread_mutex_init(&orch->mtx, NULL);
@@ -575,6 +717,18 @@ void misc_orchestrator_push(misc_orchestrator_t* orch, pfn_mac_notify func, pfn_
 uint32_t misc_orchestrator_get_worker_count(misc_orchestrator_t* orch) {
     mac_return_val_if_fail(orch, 0);
     return orch->cnt;
+}
+
+uint32_t misc_get_hardware_concurrency()
+{
+#ifdef _WIN32
+    SYSTEM_INFO sysinfo;
+    GetSystemInfo(&sysinfo);
+    return misc_clampu((uint32_t)sysinfo.dwNumberOfProcessors, DEF_ORCH_WORKER_MIN_CNT, DEF_ORCH_WORKER_MAX_CNT);
+#else // _WIN32
+    long cnt = sysconf(_SC_NPROCESSORS_ONLN);
+    return misc_clampu((uint32_t)cnt, DEF_ORCH_WORKER_MIN_CNT, DEF_ORCH_WORKER_MAX_CNT);
+#endif // _WIN32
 }
 
 #pragma endregion // orchestrator

@@ -1,3 +1,4 @@
+#include <pthread.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -115,6 +116,19 @@ typedef struct _mac_encoder {
     atomic_uint_fast32_t ref;
 } mac_encoder_t;
 
+typedef struct _mac_encoder_convert_job {
+    mac_vfs_source_t core;
+    struct _mac_encoder_convert_job* next;
+    mac_encoder_t* enc;
+    pthread_t th;
+    // c_byte_array_t* sink;
+    uint64_t offset, range; // PCM 采样帧, 对齐 samples_per_block
+    uint8_t* sink;
+    uint64_t frames, bytes; // 产物
+    uint32_t idx;
+    mac_error_code_e err;
+} mac_encoder_convert_job_t;
+
 #pragma region encoder_container_wrapper
 /* Encode exactly one APE frame worth of PCM (`pcm_samples` interleaved
  * s16le samples = `pcm_bytes` bytes) and append the resulting frame
@@ -215,11 +229,6 @@ typedef struct _mac_pcm_wave_info {
 } mac_pcm_wave_info_t;
 
 static bool mac_encoder_init_from_wave(mac_encoder_t* enc, const mac_pcm_wave_info_t* info, mac_error_t** err);
-
-static bool mac_encoder_push_process_frames_working(mac_encoder_t* enc, uint8_t** pcm, uint8_t** ape, uint32_t* bytes, mac_error_t** err);
-static bool mac_encoder_push_process_frames_prepare(mac_encoder_t* enc, uint8_t** pcm, uint8_t** ape, uint32_t* bytes, mac_error_t** err);
-static bool mac_encoder_pull_process_frames_working(mac_encoder_t* enc, uint8_t** pcm, uint8_t** ape, uint32_t* bytes, mac_error_t** err);
-static bool mac_encoder_pull_process_frames_prepare(mac_encoder_t* enc, uint8_t** pcm, uint8_t** ape, uint32_t* bytes, mac_error_t** err);
 
 static uint16_t misc_wave_rd_u16_le(const uint8_t* p)
 {
@@ -908,6 +917,19 @@ static bool mac_encoder_pull_process_frames_prepare(mac_encoder_t* enc, uint8_t*
     return true;
 }
 #pragma endregion // encoder_process
+#pragma region encoder_convert
+
+static void* mac_encoder_convert_job(void* args) {
+    // mac_encoder_convert_job_t job = {};
+    mac_encoder_convert_job_t* curr = (mac_encoder_convert_job_t*)args;
+
+    // todo 如果 curr.offset + curr.range * 2 小于总帧数，且 curr->idx > 0, 再开一个线程
+    if (curr->next)
+        pthread_join(curr->next->th, NULL);
+    return NULL;
+}
+
+#pragma endregion // encoder_convert
 static bool mac_encoder_init_config(mac_encoder_t* enc, const mac_wavefmt_t* fmt, mac_error_t** err)
 {
     mac_return_error_if_fail(enc && fmt, err, MAC_ERROR_BAD_PARAMETER);
@@ -1054,6 +1076,15 @@ mac_encoder_t* MAC_API mac_encoder_new_with_source(const mac_data_source_t* src,
 }
 
 //
+//  预先配置的默认 push 模型
+//  用户通过 mac_encoder_submit_frames 提供 PCM 数据源
+//  跳过探测 PCM 头逻辑
+mac_encoder_t* MAC_API mac_encoder_new_with_config(const mac_encoder_config_t* cfg, mac_error_t** err)
+{
+    return mac_encoder_new_full(NULL, cfg, NULL, err);
+}
+
+//
 //  默认 push 模型
 //  用户通过 mac_encoder_submit_frames 提供 PCM 数据源
 //  首次调用 mac_encoder_submit_frames 时将探测 PCM 格式
@@ -1063,13 +1094,37 @@ mac_encoder_t* MAC_API mac_encoder_new()
 }
 
 //
-//  预先配置的默认 push 模型
-//  用户通过 mac_encoder_submit_frames 提供 PCM 数据源
-//  跳过探测 PCM 头逻辑
-mac_encoder_t* MAC_API mac_encoder_new_with_config(const mac_encoder_config_t* cfg, mac_error_t** err)
-{
-    return mac_encoder_new_full(NULL, cfg, NULL, err);
+//  高级 api 
+//  输入 wav 文件路径，支持 adpcm
+//  输出 ape blob
+uint8_t* MAC_API mac_encoder_convert(const char* pin, mac_encode_levels_e level, mac_cancellable_t* cancellable, uint32_t* bytes, mac_error_t** err) {
+    if (MAC_UNLIKELY(!(pin && bytes))) {
+        mac_set_error_and_return(err, MAC_ERROR_BAD_PARAMETER, NULL);
+    }
+    mac_encoder_t enc = {
+        .compression_level = level,
+    };
+    uint32_t max_jobs = misc_get_hardware_concurrency() - 1;
+    mac_encoder_convert_job_t* job = mac_malloc0(sizeof(mac_encoder_convert_job_t) * max_jobs);
+    job->core.path = pin;
+    job->enc = &enc;
+    job->idx = max_jobs;
+    enc.pull = mac_encoder_pull_new((mac_data_source_t*)&job, &job);
+    mac_vfs_source_init(&job->core, pin);
+    mac_encoder_pull_process_frames_working(&enc, NULL, &job->sink, (uint32_t*)&job->bytes, err);
+// todo
+// 按帧切开最多不超过cpu核心数量的线程数，每个线程最少处理大约 10s， 例如 job.range = 441000
+    job->th = pthread_create(NULL, NULL, mac_encoder_convert_job, job);
+
+    pthread_join(job->th, NULL);
+// todo 拼接所有 ape 帧
+    uint8_t* ret = job->sink;
+    *bytes = job->bytes;
+    mac_vfs_source_destroy(&job->core);
+    mac_free(job);
+    return ret;
 }
+
 
 //
 //  从配置中读取参数

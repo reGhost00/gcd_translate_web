@@ -64,19 +64,36 @@ bool mac_misc_ape_info_to_wavefmt(const mac_ape_info_t* info, mac_wavefmt_t* fmt
 #pragma endregion // ape_container_internal
 
 #pragma region platform_specific
+typedef struct _mac_vfs_source {
+    mac_data_source_t core;
+    struct _mac_vfs_source* next;
+    const char* path;
 #ifdef _WIN32
+    wchar_t* wpath;
+    void* hwnd; // HWAND
+    uint32_t wlen;
+} mac_vfs_source_t;
+
 wchar_t* misc_utf8_to_utf16(const char* utf8, uint32_t* len);
 char* misc_utf16_to_utf8(const wchar_t* utf16, uint32_t* len);
 #define pf_strcasecmp(s1, s2) stricmp(s1, s2)
 #define pf_strncasecmp(s1, s2, n) strnicmp(s1, s2, n)
 #define pf_sleep_milliseconds(ms) Sleep(ms)
 #else
+    int fd;
+} mac_vfs_source_t;
+
 #define misc_utf8_to_utf16(str, len)
 #define misc_utf16_to_utf8(str, len)
 #define pf_strcasecmp(s1, s2) strcasecmp(s1, s2)
 #define pf_strncasecmp(s1, s2, n) strncasecmp(s1, s2, n)
 void pf_sleep_milliseconds(uint32_t ms);
 #endif
+
+void mac_vfs_source_destroy(mac_vfs_source_t* source);
+bool mac_vfs_source_init(mac_vfs_source_t* source, const char* path);
+bool mac_vfs_source_clone(mac_vfs_source_t* dst, const mac_vfs_source_t* src);
+
 #pragma endregion // platform_specific
 #pragma region alloc
 extern mac_allocator_t def_alloc;
@@ -184,6 +201,7 @@ misc_orchestrator_t* misc_orchestrator_new(uint32_t cnt);
 void misc_orchestrator_free(misc_orchestrator_t* orch);
 void misc_orchestrator_push(misc_orchestrator_t* orch, pfn_mac_notify func, pfn_mac_notify abort, void* usd);
 uint32_t misc_orchestrator_get_worker_count(misc_orchestrator_t* orch);
+uint32_t misc_get_hardware_concurrency();
 #pragma endregion // orchestrator
 #pragma region misc
 #define MAC_LIKELY(expr)   __builtin_expect(!!(expr), 1)

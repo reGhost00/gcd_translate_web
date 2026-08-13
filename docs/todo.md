@@ -178,3 +178,10 @@ typedef struct _misc_wave_header {
   working 只写帧。
 - 已知限制（非回归）：`wav_parse` 只接受 PCM16 WAV；`3rd Party/Croatian_Rhapsody_马克西姆.wav`
   （IMA ADPCM, fmt=17）和 v3.97 旧格式 .ape（Eagles / Carpenters）按设计被拒绝。
+
+
+
+1–2 已写：`cmac/docs/convert-config-and-range.md`
+   - Q1：cfg 拆成「等级」和「PCM 完备」两档；PCM 未决停 PREPARE，完备才 WORKING。
+   - Q2：按 range 切 + 推挽 process 方向对，现码不能直接做；上游是每帧一个 worker 不是切段。
+
