@@ -303,15 +303,20 @@ IMA ADPCM（`WAVE_FORMAT_IMA_ADPCM = 0x0011`）按块保存 step/predictor，**�
 
 ### 2.9 线程怎么起
 
-丢掉 stub 里「工人里再 spawn next、链表 join」的写法。
+不用线程池。`mac_encoder_convert` 一次调用算完就结束，复用线程的收益盖不过实现成本。
 
-| 做法 | 评价 |
-|---|---|
-| 主线程算 N，一次性 `pthread_create` N 个，再 `join` 齐 | 第一版够用。N ≤ ncpu，一次 convert 生命周期短 |
-| `misc_orchestrator`（`misc.c:553`，6..64 worker） | 已有池，codec 没用。多路 convert / async 时再接，避免每次建拆线程 |
-| 上游式每帧一个 job | 否。见 2.3 |
+主线程只起 job0。每个 worker 自己决定要不要再 spawn child：
 
-第一版直接 pthread 即可，不要堵在抽 threadpool 上。池化是 P2。
+```
+child->offset = curr->offset + curr->range
+child->range  = min(total - child->offset, curr->range)
+```
+
+条件：`idx > 0`（还剩线程名额）且 `offset + 2*range < total`（后面至少还能再塞一段同样长的 range）。否则本线程把余下全部吃掉。
+
+因此前 N-1 段等长（对齐 `samples_per_block`，约 10 s），最后一段略长（不到 2×range，或在顶到核数时吃掉剩余）。链表 `next` + 出口 `pthread_join(next)`，主线程只 join job0。
+
+`ncpu` 用未夹 6..64 的原始核数，再夹到 `[1, 32]`。
 
 ### 2.10 `mac_decoder_convert`
 
@@ -353,15 +358,13 @@ IMA ADPCM（`WAVE_FORMAT_IMA_ADPCM = 0x0011`）按块保存 step/predictor，**�
 ## 4. 实施顺序
 
 ```
-P0  §1 partial config + process 入口放行 WORKING + samples_per_block 跟等级
-P0  填 VFS read/seek/query；补 range 帽（累计读满 range 返回 0）
-P0  单线程 mac_encoder_convert：探头 → pull process 循环 → process_finish
-    （先证明 APEF→.ape 这条链，不管并行）
-P1  按 §2.6 切段 + 每 job 自有 encoder + 拼装
-P1  帧 / job 边界轮询 cancellable
-P1  探头接受 IMA ADPCM：第一版整文件解成 PCM 再走同一条并行路径
+P0  §1 partial config + process 入口放行 WORKING + samples_per_block 跟等级   ✅
+P0  填 VFS read/seek/query；range 帽（累计读满 range 返回 0）                 ✅
+P0  mac_encoder_convert：探头 → 工人 spawn child → process → process_finish  ✅
+    convert.cli 写出同目录 .ape
+P1  帧 / job 边界轮询 cancellable                                            ✅（已接）
+P1  探头接受 IMA ADPCM：整文件解成 PCM 再走同一条并行路径                    ✅
 P2  mac_decoder_convert（seek 表切段）
-P2  orchestrator 池化；短文件保持 n_jobs=1
 P2  与上游 CompressFileW2 同文件字节级对照
 ```
 

@@ -140,7 +140,21 @@ bool mac_decoder_submit_finish(mac_decoder_t* dec, const uint8_t* ape, uint32_t*
 
 ### 高级 API
 
-库提供了 ape 和 wav 互转的高级封装函数，可以直接产出 ape 或 wav 文件
-这些高级 api 均为**拉**模式
+`mac_encoder_convert` 把一条 WAV（PCM16 或 IMA ADPCM）编成可直接落盘的 `.ape` blob。
+只需给压缩等级；PCM 参数从文件头读取。库按约 10 s 一段、不超过 CPU 核数起线程。
 
-// todo
+```c
+uint32_t n = 0;
+mac_error_t* err = NULL;
+uint8_t* ape = mac_encoder_convert("in.wav", MAC_ENCODE_LEVEL_NORMAL, NULL, &n, &err);
+if (!ape) { mac_error_print_and_free(err); return 1; }
+FILE* f = fopen("out.ape", "wb");
+fwrite(ape, 1, n, f);
+fclose(f);
+mac_misc_free(ape);
+```
+
+命令行：`convert.cli [-level fast|normal|high|extra|insane] [file.wav ...]`
+无参数时弹出文件选择框。输出写在同目录、后缀换成 `.ape`。
+
+`mac_decoder_convert` 尚未实现。

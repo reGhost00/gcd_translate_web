@@ -202,6 +202,7 @@ void misc_orchestrator_free(misc_orchestrator_t* orch);
 void misc_orchestrator_push(misc_orchestrator_t* orch, pfn_mac_notify func, pfn_mac_notify abort, void* usd);
 uint32_t misc_orchestrator_get_worker_count(misc_orchestrator_t* orch);
 uint32_t misc_get_hardware_concurrency();
+uint32_t misc_get_cpu_count(void);
 #pragma endregion // orchestrator
 #pragma region misc
 #define MAC_LIKELY(expr)   __builtin_expect(!!(expr), 1)
@@ -212,10 +213,12 @@ int32_t misc_clampi(int32_t val, int32_t min, int32_t max);
 float misc_clampf(float val, float min, float max);
 
 uint32_t misc_maxu(uint32_t a, uint32_t b);
+uint64_t misc_maxu64(uint64_t a, uint64_t b);
 int32_t misc_maxi(int32_t a, int32_t b);
 float misc_maxf(float a, float b);
 
 uint32_t misc_minu(uint32_t a, uint32_t b);
+uint64_t misc_minu64(uint64_t a, uint64_t b);
 int32_t misc_mini(int32_t a, int32_t b);
 float misc_minf(float a, float b);
 

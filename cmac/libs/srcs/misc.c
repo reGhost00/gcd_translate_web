@@ -16,31 +16,64 @@
 
 static int64_t mac_vfs_source_read(uint8_t* buff, uint64_t bytes, void* usd) {
     mac_vfs_source_t* src = usd;
+    HANDLE hwnd;
+    DWORD got = 0;
+    if (!src || !buff || src->hwnd == INVALID_HANDLE_VALUE)
+        return -1;
+    if (!bytes)
+        return 0;
+    if (bytes > 0xffffffffu)
+        bytes = 0xffffffffu;
+    hwnd = (HANDLE)src->hwnd;
+    if (!ReadFile(hwnd, buff, (DWORD)bytes, &got, NULL))
+        return -1;
+    return (int64_t)got;
 }
 
 static int64_t mac_vfs_source_seek(uint64_t offset, mac_file_seek_e whence, void* usd) {
     mac_vfs_source_t* src = usd;
+    LARGE_INTEGER move, out;
+    DWORD method = FILE_BEGIN;
+    if (!src || src->hwnd == INVALID_HANDLE_VALUE)
+        return -1;
+    if (MAC_FILE_SEEK_CUR == whence)
+        method = FILE_CURRENT;
+    else if (MAC_FILE_SEEK_END == whence)
+        method = FILE_END;
+    move.QuadPart = (LONGLONG)offset;
+    if (!SetFilePointerEx((HANDLE)src->hwnd, move, &out, method))
+        return -1;
+    return out.QuadPart;
 }
 
 static int64_t mac_vfs_source_query(void* usd) {
     mac_vfs_source_t* src = usd;
-
+    LARGE_INTEGER sz;
+    if (!src || src->hwnd == INVALID_HANDLE_VALUE)
+        return -1;
+    if (!GetFileSizeEx((HANDLE)src->hwnd, &sz))
+        return -1;
+    return sz.QuadPart;
 }
 
 static void mac_vfs_source_close(void* usd) {
     mac_vfs_source_t* src = usd;
-    CloseHandle(src->hwnd);
+    if (!src || !src->hwnd || src->hwnd == INVALID_HANDLE_VALUE)
+        return;
+    CloseHandle((HANDLE)src->hwnd);
     src->hwnd = INVALID_HANDLE_VALUE;
 }
 
 void mac_vfs_source_destroy(mac_vfs_source_t* src) {
     if (MAC_UNLIKELY(!src)) return;
+    mac_vfs_source_close(src);
     mac_free(src->wpath);
     memset(src, 0, sizeof(mac_vfs_source_t));
 }
 
 bool mac_vfs_source_init(mac_vfs_source_t* src, const char* path) {
     mac_return_val_if_fail(src && path, false);
+    // memset(src, 0, sizeof(*src));
     src->wpath = misc_utf8_to_utf16(path, &src->wlen);
     if (MAC_UNLIKELY(!src->wpath)) return false;
     src->hwnd = CreateFileW(src->wpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
@@ -52,18 +85,28 @@ bool mac_vfs_source_init(mac_vfs_source_t* src, const char* path) {
             .close = mac_vfs_source_close
         };
         memcpy(&src->core, &defs, sizeof(mac_data_source_t));
+        src->path = path;
         return true;
     }
     mac_free(src->wpath);
+    src->wpath = NULL;
     return false;
 }
 
 bool mac_vfs_source_clone(mac_vfs_source_t* dst, const mac_vfs_source_t* src) {
-    HANDLE hwnd = CreateFileW(src->wpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE hwnd;
+    if (!dst || !src || !src->wpath)
+        return false;
+    hwnd = CreateFileW(src->wpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (MAC_LIKELY(INVALID_HANDLE_VALUE != hwnd)) {
+        size_t wbytes = (size_t)src->wlen * sizeof(wchar_t);
         memcpy(dst, src, sizeof(mac_vfs_source_t));
-        dst->wpath = mac_malloc0(src->wlen + 1);
-        memcpy(dst->wpath, src->wpath, src->wlen);
+        dst->wpath = mac_malloc(wbytes);
+        if (MAC_UNLIKELY(!dst->wpath)) {
+            CloseHandle(hwnd);
+            return false;
+        }
+        memcpy(dst->wpath, src->wpath, wbytes);
         dst->hwnd = hwnd;
         return true;
     }
@@ -100,6 +143,95 @@ char* misc_utf16_to_utf8(const wchar_t* utf16, uint32_t* len)
 }
 #else // _WIN32
 #pragma region vfs
+#include <fcntl.h>
+#include <limits.h>
+#include <unistd.h>
+
+static int64_t mac_vfs_source_read(uint8_t* buff, uint64_t bytes, void* usd) {
+    mac_vfs_source_t* src = usd;
+    ssize_t got;
+    size_t want;
+    if (!src || !buff || src->fd < 0)
+        return -1;
+    if (!bytes)
+        return 0;
+    want = (bytes > (uint64_t)SSIZE_MAX) ? (size_t)SSIZE_MAX : (size_t)bytes;
+    got = read(src->fd, buff, want);
+    return (int64_t)got;
+}
+
+static int64_t mac_vfs_source_seek(uint64_t offset, mac_file_seek_e whence, void* usd) {
+    mac_vfs_source_t* src = usd;
+    int method = SEEK_SET;
+    off_t out;
+    if (!src || src->fd < 0)
+        return -1;
+    if (MAC_FILE_SEEK_CUR == whence)
+        method = SEEK_CUR;
+    else if (MAC_FILE_SEEK_END == whence)
+        method = SEEK_END;
+    out = lseek(src->fd, (off_t)offset, method);
+    return (out < 0) ? -1 : (int64_t)out;
+}
+
+static int64_t mac_vfs_source_query(void* usd) {
+    mac_vfs_source_t* src = usd;
+    off_t cur, end;
+    if (!src || src->fd < 0)
+        return -1;
+    cur = lseek(src->fd, 0, SEEK_CUR);
+    if (cur < 0)
+        return -1;
+    end = lseek(src->fd, 0, SEEK_END);
+    lseek(src->fd, cur, SEEK_SET);
+    return (end < 0) ? -1 : (int64_t)end;
+}
+
+static void mac_vfs_source_close(void* usd) {
+    mac_vfs_source_t* src = usd;
+    if (!src || src->fd < 0)
+        return;
+    close(src->fd);
+    src->fd = -1;
+}
+
+void mac_vfs_source_destroy(mac_vfs_source_t* src) {
+    if (MAC_UNLIKELY(!src)) return;
+    mac_vfs_source_close(src);
+    memset(src, 0, sizeof(mac_vfs_source_t));
+    src->fd = -1;
+}
+
+bool mac_vfs_source_init(mac_vfs_source_t* src, const char* path) {
+    if (!src || !path) return false;
+    memset(src, 0, sizeof(*src));
+    src->path = path;
+    src->fd = open(path, O_RDONLY);
+    if (src->fd < 0)
+        return false;
+    {
+        static const mac_data_source_t defs = {
+            .read = mac_vfs_source_read,
+            .seek = mac_vfs_source_seek,
+            .query = mac_vfs_source_query,
+            .close = mac_vfs_source_close
+        };
+        memcpy(&src->core, &defs, sizeof(mac_data_source_t));
+    }
+    return true;
+}
+
+bool mac_vfs_source_clone(mac_vfs_source_t* dst, const mac_vfs_source_t* src) {
+    int fd;
+    if (!dst || !src || !src->path)
+        return false;
+    fd = open(src->path, O_RDONLY);
+    if (fd < 0)
+        return false;
+    memcpy(dst, src, sizeof(mac_vfs_source_t));
+    dst->fd = fd;
+    return true;
+}
 #pragma endregion // vfs
 void pf_sleep_milliseconds(uint32_t ms) {
     struct timespec ts = {
@@ -442,10 +574,8 @@ void mac_error_propagate(mac_error_t** dst, mac_error_t* src)
         mac_error_free(src);
         return;
     }
-    if (*dst) {
+    if (*dst) 
         mac_error_free(*dst);
-        *dst = NULL;
-    }
     *dst = src;
 }
 
@@ -719,16 +849,21 @@ uint32_t misc_orchestrator_get_worker_count(misc_orchestrator_t* orch) {
     return orch->cnt;
 }
 
-uint32_t misc_get_hardware_concurrency()
+uint32_t misc_get_cpu_count(void)
 {
 #ifdef _WIN32
     SYSTEM_INFO sysinfo;
     GetSystemInfo(&sysinfo);
-    return misc_clampu((uint32_t)sysinfo.dwNumberOfProcessors, DEF_ORCH_WORKER_MIN_CNT, DEF_ORCH_WORKER_MAX_CNT);
-#else // _WIN32
+    return misc_clampu(sysinfo.dwNumberOfProcessors, 1, DEF_ORCH_WORKER_MAX_CNT);
+#else
     long cnt = sysconf(_SC_NPROCESSORS_ONLN);
-    return misc_clampu((uint32_t)cnt, DEF_ORCH_WORKER_MIN_CNT, DEF_ORCH_WORKER_MAX_CNT);
-#endif // _WIN32
+    return misc_clampi(cnt, 1, DEF_ORCH_WORKER_MAX_CNT);
+#endif
+}
+
+uint32_t misc_get_hardware_concurrency()
+{
+    return misc_clampu(misc_get_cpu_count(), DEF_ORCH_WORKER_MIN_CNT, DEF_ORCH_WORKER_MAX_CNT);
 }
 
 #pragma endregion // orchestrator
@@ -943,6 +1078,8 @@ uint32_t misc_crc32(const uint8_t* buf, size_t len)
 #pragma endregion // crc32
 #pragma endregion // bitstream
 #pragma region interfaces_private
+uint64_t misc_maxu64(uint64_t a, uint64_t b) { return a > b ? a : b; }
+
 uint32_t misc_maxu(uint32_t a, uint32_t b) { return a > b ? a : b; }
 
 int32_t misc_maxi(int32_t a, int32_t b) { return a > b ? a : b; }
@@ -950,6 +1087,8 @@ int32_t misc_maxi(int32_t a, int32_t b) { return a > b ? a : b; }
 float misc_maxf(float a, float b) { return a > b ? a : b; }
 
 uint32_t misc_minu(uint32_t a, uint32_t b) { return a < b ? a : b; }
+
+uint64_t misc_minu64(uint64_t a, uint64_t b) { return a < b ? a : b; }
 
 int32_t misc_mini(int32_t a, int32_t b) { return a < b ? a : b; }
 

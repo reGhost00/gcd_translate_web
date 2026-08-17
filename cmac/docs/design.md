@@ -84,15 +84,16 @@ codec mac_encoder_t / mac_decoder_t （submit / finish / 帧状态机 / nSeekRem
 | | 编码器 | 解码器 |
 |--|--------|--------|
 | 无 config | **是**：探测/解析输入流头（历史兼容 WAV 探测；APE 路径解析 DESCRIPTOR+HEADER+SEEK+ALIGN） | **是**：`mac_misc_ape_parse` + 应用 `Convert32BitSeekTable` 等价处理 |
-| 有 config | **跳过 PCM 探测**，直接 working；PCM 格式取自 config | **不代替** APE 容器头；仅提供**输出 PCM 期望布局**校验/缓冲预分配 |
+| 有 config、PCM 完备 | **跳过 PCM 探测**，直接 working；PCM 格式取自 config | **不代替** APE 容器头；仅提供**输出 PCM 期望布局**校验/缓冲预分配 |
+| 有 config、仅 level（PCM 字段为 0） | **停 PREPARE**，仍探测 WAV；`compression_level` 保留 | （解码器无此旋钮） |
 
 ## `mac_encoder_new_with_config` 合理字段
 
 用户易知的音频与编码参数——`mac_encoder_config_t`：
 
-- `pcm_format`：channels / sample_rate / bits / block_align
-- `samples_per_block`（= APE `nBlocksPerFrame`）
-- （后续）`compression_level`
+- `pcm_format`：channels / sample_rate / bits / block_align（可全 0 = 仍探测）
+- `samples_per_block`（= APE `nBlocksPerFrame`；0 时按 `level` 推导）
+- `compression_level` / `level`
 - 可选 `total_pcm_frames`（辅助 last final frame）
 
 **不是**描述符/seek 表。
@@ -151,8 +152,8 @@ bool MAC_API mac_decoder_process_frames(mac_decoder_t* dec, uint8_t** ape, uint8
 - **没有**输出容量协商：无 `MAC_NEED_MORE_SPACE` / `MAC_ERROR_TOO_MUCH_DATA`，
   `*bytes` 为「输入原始字节数 → 输出产物字节数」，非 back-pressure 协议。
 - decoder process 强制 `ape && *ape && pcm && *pcm && bytes && *bytes`（不支持只解析头/查询）。
-- 推挽（pull）模式不可用：`mac_decoder_process_frames` / `mac_encoder_process_frames`
-  入口直接拒绝 `dec->pull` / `enc->pull`。
+- 推挽（pull）模式：`mac_encoder_process_frames` 在 `enc->pull` 时允许 `pcm == NULL`；解码器入口对 pull 同样放行。
+- `mac_encoder_process_frames` 在 PREPARE 或 WORKING 时走 prepare（WORKING = 已有 PCM config，跳过探头）。
 
 （旧「目标 API」——NULL 查询、in_size/out_size、NEED_MORE_SPACE——见
 `docs/api-design-diff-current-vs-requested.md`，与当前实现不符，未实现。）

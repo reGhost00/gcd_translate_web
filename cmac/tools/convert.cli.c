@@ -26,6 +26,30 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <wchar.h>
+
+static wchar_t* utf8_to_wide(const char* utf8)
+{
+    int n;
+    wchar_t* w;
+    if (!utf8) return NULL;
+    n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
+    if (n <= 0) return NULL;
+    w = (wchar_t*)malloc((size_t)n * sizeof(wchar_t));
+    if (!w) return NULL;
+    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w, n);
+    return w;
+}
+
+static FILE* open_utf8(const char* path, const wchar_t* wmode)
+{
+    wchar_t* wpath = utf8_to_wide(path);
+    FILE* f;
+    if (!wpath) return NULL;
+    f = _wfopen(wpath, wmode);
+    free(wpath);
+    return f;
+}
 #endif
 
 static mac_encode_levels_e parse_level(const char* s)
@@ -72,7 +96,11 @@ static const char* derive_output_path(const char* in_path, char* scratch, size_t
 
 static int write_file(const char* path, const uint8_t* bytes, uint32_t n)
 {
+#ifdef _WIN32
+    FILE* f = open_utf8(path, L"wb");
+#else
     FILE* f = fopen(path, "wb");
+#endif
     if (!f) {
         fprintf(stderr, "  cannot open '%s' for write: %s\n", path, strerror(errno));
         return 0;
@@ -89,12 +117,30 @@ static int write_file(const char* path, const uint8_t* bytes, uint32_t n)
 
 static bool process_one(const char* in_path, mac_encode_levels_e level)
 {
+    mac_error_t* err = NULL;
+    uint32_t n = 0;
+    uint8_t* ape;
+    char scratch[2048];
+    const char* out;
+
     fprintf(stdout, "%s -> ", in_path);
     fflush(stdout);
 
-    // mac_cancellable_t* canc = mac_cancellable_new();
-
-    return false;
+    ape = mac_encoder_convert(in_path, level, NULL, &n, &err);
+    if (!ape) {
+        fprintf(stdout, "FAILED\n");
+        if (err)
+            mac_error_print_and_free(err);
+        return false;
+    }
+    out = derive_output_path(in_path, scratch, sizeof(scratch));
+    if (!write_file(out, ape, n)) {
+        mac_misc_free(ape);
+        return false;
+    }
+    mac_misc_free(ape);
+    fprintf(stdout, "%s (%u bytes)\n", out, n);
+    return true;
 }
 
 /* Open the system file picker (tinyfiledialogs, same as player.c) and
@@ -134,9 +180,18 @@ static int process_dialog_selection(mac_encode_levels_e level)
 
 static int is_dir(const char* path)
 {
+#ifdef _WIN32
+    wchar_t* wpath = utf8_to_wide(path);
+    DWORD attr;
+    if (!wpath) return 0;
+    attr = GetFileAttributesW(wpath);
+    free(wpath);
+    return (attr != INVALID_FILE_ATTRIBUTES) && (attr & FILE_ATTRIBUTE_DIRECTORY);
+#else
     struct stat st;
     if (stat(path, &st) != 0) return 0;
     return S_ISDIR(st.st_mode);
+#endif
 }
 
 /* Walk a directory non-recursively, processing every *.wav. */
@@ -146,17 +201,31 @@ static int process_dir(const char* dir, mac_encode_levels_e level)
 #ifdef _WIN32
     char pattern[1024];
     snprintf(pattern, sizeof(pattern), "%s\\*.wav", dir);
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW((const wchar_t*)pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    do {
-        if (fd.cFileName[0] == '.') continue;
-        char full[2048];
-        snprintf(full, sizeof(full), "%s\\%ls", dir, (const wchar_t*)fd.cFileName);
-        if (process_one(full, level)) n_ok++;
-        n_files++;
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
+    {
+        wchar_t* wpattern = utf8_to_wide(pattern);
+        WIN32_FIND_DATAW fd;
+        HANDLE h;
+        if (!wpattern) return 0;
+        h = FindFirstFileW(wpattern, &fd);
+        free(wpattern);
+        if (h == INVALID_HANDLE_VALUE) return 0;
+        do {
+            char* name;
+            char full[2048];
+            int n;
+            if (fd.cFileName[0] == '.') continue;
+            n = WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, NULL, 0, NULL, NULL);
+            if (n <= 0) continue;
+            name = (char*)malloc((size_t)n);
+            if (!name) continue;
+            WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name, n, NULL, NULL);
+            snprintf(full, sizeof(full), "%s\\%s", dir, name);
+            free(name);
+            if (process_one(full, level)) n_ok++;
+            n_files++;
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
 #else
     char pattern[2048];
     snprintf(pattern, sizeof(pattern), "%s/*.wav", dir);
@@ -186,6 +255,10 @@ static void usage(const char* prog)
 
 int main(int argc, char** argv)
 {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#endif
     mac_encode_levels_e level = MAC_ENCODE_LEVEL_NORMAL;
     int i_mode = 0;
     int positional_count = 0;

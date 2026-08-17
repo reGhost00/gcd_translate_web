@@ -458,7 +458,9 @@ void MAC_API mac_cancellable_free(mac_cancellable_t* cancellable);
  *
  * Use `mac_encoder_config_t` to declare the input PCM layout
  * (sample rate, channels, blocks-per-frame, total sample count
- * for accurate `final_frame_blocks`).
+ * for accurate `final_frame_blocks`). A config that only sets
+ * `level` (PCM fields left zero) stays in PREPARE and still probes
+ * the WAV header; WORKING is entered only when PCM is complete.
  */
 
 typedef enum _mac_encode_levels : uint16_t {
@@ -511,6 +513,17 @@ mac_encoder_t* MAC_API mac_encoder_new_with_config(const mac_encoder_config_t* c
 mac_encoder_t* MAC_API mac_encoder_new();
 
 
+/**
+ * Encode a WAV file (PCM16 or IMA ADPCM) to a complete `.ape` blob.
+ *
+ * Compression `level` is the only required knob; PCM layout is read from
+ * the file. Work is split across at most one thread per CPU core, each
+ * covering at least ~10 s of audio (aligned to `samples_per_block`).
+ * `cancellable` is polled between frames; pass NULL to ignore.
+ *
+ * On success the caller owns `*bytes` of returned memory and must release
+ * it with `mac_misc_free`. On failure returns NULL.
+ */
 uint8_t* MAC_API mac_encoder_convert(const char* pin, mac_encode_levels_e level, mac_cancellable_t* cancellable, uint32_t* bytes, mac_error_t** err);
 
 /** 

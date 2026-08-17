@@ -948,7 +948,7 @@ static bool pull_chunked_driver(mac_encoder_t* enc, convert_result_t* r)
                 return false;
             }
             mac_error_code_e code = e->code;
-            mac_error_free(e);
+            // mac_error_free(e);
             if (code == MAC_EOF)
             {
                 break;

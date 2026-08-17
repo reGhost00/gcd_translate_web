@@ -2,8 +2,11 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "adpcm-lib.h"
+#include "cmac.h"
 #include "cter.h"
 #include "inner.h"
+#include "misc.h"
 
 #pragma region encoder
 #pragma region encoder_private
@@ -102,7 +105,12 @@ typedef union _mac_encode_handle {
 } mac_encode_handle_u;
 
 typedef struct _mac_encoder {
+// 以下成员结构兼容 mac_encoder_convert_ctx_t
     mac_encoder_config_t cfg;
+    mac_encode_levels_e compression_level;
+    mac_encoder_state_e state;
+// 兼容结束
+
     mac_encode_handle_u handle;
     c_byte_array_t*     sink;          // APE product staging
     misc_ape_builder_t* ape_builder;   // built lazily in PREPARE
@@ -110,24 +118,40 @@ typedef struct _mac_encoder {
     mac_encoder_pull_t* pull;          // non-NULL iff push-pull
 
     uint64_t    frames;        // PCM frames encoded
-    mac_encoder_state_e state;
-    mac_encode_levels_e compression_level;
     uint32_t    last_frame_blocks;
     atomic_uint_fast32_t ref;
 } mac_encoder_t;
 
+typedef struct _mac_encoder_convert_ctx mac_encoder_convert_ctx_t;
+
 typedef struct _mac_encoder_convert_job {
-    mac_vfs_source_t core;
-    struct _mac_encoder_convert_job* next;
-    mac_encoder_t* enc;
+    // mac_vfs_source_t core;
+    // struct _mac_encoder_convert_job* next;
+    mac_encoder_convert_ctx_t* ctx;
+    // mac_encoder_t* enc;
     pthread_t th;
-    // c_byte_array_t* sink;
-    uint64_t offset, range; // PCM 采样帧, 对齐 samples_per_block
-    uint8_t* sink;
-    uint64_t frames, bytes; // 产物
+    // uint64_t offset, range, remain;
+    uint8_t* apef;
+    uint64_t offset, range;
     uint32_t idx;
     mac_error_code_e err;
 } mac_encoder_convert_job_t;
+
+typedef struct _mac_encoder_convert_ctx {
+// 以下成员结构兼容 mac_encoder_t
+    mac_encoder_config_t cfg;
+    mac_encode_levels_e compression_level;
+    uint32_t ncpu;
+// 兼容结束 
+    uint32_t njob;
+    uint32_t offset;
+    mac_vfs_source_t core;
+    uint8_t* pcm;
+    // uint32_t offset, range;
+    uint64_t total, range;
+    mac_cancellable_t* cancel;
+    mac_encoder_convert_job_t* jobs;
+} mac_encoder_convert_ctx_t;
 
 #pragma region encoder_container_wrapper
 /* Encode exactly one APE frame worth of PCM (`pcm_samples` interleaved
@@ -222,10 +246,16 @@ static bool mac_encoder_append_pcm_frame(mac_encoder_t* enc, const uint8_t* pcm,
 #pragma endregion // encoder_container_wrapper
 #pragma region encoder_init
 #pragma region encoder_core
+#define WAVE_FORMAT_IMA_ADPCM 0x0011u
+
 typedef struct _mac_pcm_wave_info {
     mac_wavefmt_t fmt;
     uint32_t data_offset;
     uint64_t total_pcm_frames;
+    uint16_t storage_tag;
+    uint16_t adpcm_block_align;
+    uint16_t adpcm_samples_per_block;
+    uint8_t  adpcm_bps;
 } mac_pcm_wave_info_t;
 
 static bool mac_encoder_init_from_wave(mac_encoder_t* enc, const mac_pcm_wave_info_t* info, mac_error_t** err);
@@ -422,7 +452,7 @@ static bool mac_encoder_push_finish(mac_encoder_t* enc, const uint8_t* blob, uin
      * normal WORKING path; the remaining < 1 frame tail is then
      * emitted as a short final APE frame whose real sample count is
      * recorded in `nFinalFrameBlocks`. */
-    mac_return_val_if_true(E_ENCODER_STATE_WORKING < enc->state, false);
+    mac_return_val_if_true(E_ENCODER_STATE_PROCESS == enc->state, false);
     if (E_ENCODER_STATE_DONE != enc->state && blob && bytes && *bytes) {
         uint8_t* curr = (uint8_t*)blob;
         uint32_t available = *bytes;
@@ -632,6 +662,7 @@ static bool mac_encoder_pull_finish(mac_encoder_t* enc, uint32_t* bytes, uint8_t
         }
 
         mac_error_propagate(err, e);
+        e = NULL;
         if (!enc->sink->len)
             return false;
         break;
@@ -724,7 +755,7 @@ static bool mac_encoder_process_emit_frame(mac_encoder_t* enc, const uint8_t* pc
     mac_return_error_if_fail(enc && pcm && ape && written && samples, err, MAC_ERROR_BAD_PARAMETER);
     uint8_t* frame = NULL;
     uint32_t frame_bytes = 0;
-    mac_encode_levels_e level = enc->compression_level ? enc->compression_level : MAC_ENCODE_LEVEL_NORMAL;
+    mac_encode_levels_e level = enc->compression_level ? enc->compression_level : MAC_ENCODE_LEVEL_HIGH;
     if (MAC_UNLIKELY(!mac_frame_encode((const int16_t*)pcm, samples, enc->cfg.pcm_format.channels, level, &frame, &frame_bytes))) {
         mac_set_error_and_return(err, MAC_ERROR_ENCODER_FRAME, false);
     }
@@ -773,7 +804,6 @@ static bool mac_encoder_push_process_frames_working(mac_encoder_t* enc, uint8_t*
  * 成功后 state → PROCESS，handle.process → push working。 */
 static bool mac_encoder_push_process_frames_prepare(mac_encoder_t* enc, uint8_t** pcm, uint8_t** ape, uint32_t* bytes, mac_error_t** err)
 {
-    mac_return_val_if_true(enc->state, false);
     mac_return_error_if_fail(pcm && *pcm && ape && *ape && bytes && *bytes, err, MAC_ERROR_BAD_PARAMETER);
 
     uint8_t* curr = *pcm;
@@ -889,8 +919,11 @@ static bool mac_encoder_pull_process_frames_prepare(mac_encoder_t* enc, uint8_t*
                 break;
             }
             if (!e || e->code != MAC_NEED_MORE_DATA) {
-                if (e) mac_error_propagate(err, e);
-                else mac_set_error(err, MAC_ERROR_OPERATION_FAILED);
+                if (e) 
+                    mac_error_propagate(err, e);
+                else {
+                    mac_set_error(err, MAC_ERROR_OPERATION_FAILED);
+                }
                 return false;
             }
             mac_error_free(e);
@@ -919,14 +952,329 @@ static bool mac_encoder_pull_process_frames_prepare(mac_encoder_t* enc, uint8_t*
 #pragma endregion // encoder_process
 #pragma region encoder_convert
 
-static void* mac_encoder_convert_job(void* args) {
-    // mac_encoder_convert_job_t job = {};
-    mac_encoder_convert_job_t* curr = (mac_encoder_convert_job_t*)args;
+// static uint64_t mac_encoder_convert_min_u64(uint64_t a, uint64_t b)
+// {
+//     return a < b ? a : b;
+// }
 
-    // todo 如果 curr.offset + curr.range * 2 小于总帧数，且 curr->idx > 0, 再开一个线程
-    if (curr->next)
-        pthread_join(curr->next->th, NULL);
+static bool mac_encoder_convert_cancelled(mac_encoder_convert_ctx_t* ctx, mac_error_t** err)
+{
+    return ctx && ctx->cancel && mac_cancellable_set_error_if_cancelled(ctx->cancel, err);
+}
+
+static bool mac_encoder_convert_parse_adpcm(const uint8_t* data, uint64_t bytes, mac_pcm_wave_info_t* info, mac_error_t** err)
+{
+    uint64_t pos = 12;
+    bool have_fmt = false;
+    bool have_data = false;
+    bool have_fact = false;
+    uint32_t data_chunk_size = 0;
+
+    mac_return_error_if_fail(data && info, err, MAC_ERROR_BAD_PARAMETER);
+    mac_return_error_if_true(bytes < 12, err, MAC_NEED_MORE_DATA);
+    mac_return_error_if_true(memcmp(data, "RIFF", 4) || memcmp(data + 8, "WAVE", 4), err, MAC_ERROR_INVALID_INPUT_FILE);
+    memset(info, 0, sizeof(*info));
+
+    while (pos + 8 <= bytes) {
+        const uint8_t* chunk = data + pos;
+        uint32_t chunk_size = misc_wave_rd_u32_le(chunk + 4);
+        bool chunk_complete = (pos + 8 + misc_wave_align_u64(chunk_size, 2)) <= bytes;
+        bool is_fmt = memcmp(chunk, "fmt ", 4) == 0;
+        bool is_fact = memcmp(chunk, "fact", 4) == 0;
+        bool is_data = memcmp(chunk, "data", 4) == 0;
+
+        if ((is_fmt || is_fact) && !chunk_complete) {
+            mac_set_error(err, MAC_NEED_MORE_DATA);
+            return false;
+        }
+        if (is_fmt) {
+            uint16_t format_tag;
+            uint16_t channels;
+            uint32_t rate;
+            mac_return_error_if_true(chunk_size < 20, err, MAC_ERROR_INVALID_INPUT_FILE);
+            format_tag = misc_wave_rd_u16_le(chunk + 8);
+            mac_return_error_if_true(WAVE_FORMAT_IMA_ADPCM != format_tag, err, MAC_ERROR_INVALID_INPUT_FILE);
+            channels = misc_wave_rd_u16_le(chunk + 10);
+            rate = misc_wave_rd_u32_le(chunk + 12);
+            mac_return_error_if_true(!channels || !rate, err, MAC_ERROR_INVALID_INPUT_FILE);
+            info->storage_tag = format_tag;
+            info->adpcm_block_align = misc_wave_rd_u16_le(chunk + 20);
+            info->adpcm_bps = (uint8_t)misc_wave_rd_u16_le(chunk + 22);
+            info->adpcm_samples_per_block = misc_wave_rd_u16_le(chunk + 26);
+            if (!info->adpcm_bps)
+                info->adpcm_bps = 4;
+            mac_return_error_if_true(!info->adpcm_block_align || !info->adpcm_samples_per_block, err, MAC_ERROR_INVALID_INPUT_FILE);
+            info->fmt.format = MAC_WAVE_TYPE_PCM;
+            info->fmt.channels = channels;
+            info->fmt.samples_per_sec = rate;
+            info->fmt.bits_per_sample = MAC_WAVE_16BIT_PER_SAMPLE;
+            info->fmt.block_align = (uint16_t)(channels * sizeof(int16_t));
+            info->fmt.avg_bytes_per_sec = rate * info->fmt.block_align;
+            have_fmt = true;
+        }
+        else if (is_fact) {
+            mac_return_error_if_true(chunk_size < 4, err, MAC_ERROR_INVALID_INPUT_FILE);
+            info->total_pcm_frames = misc_wave_rd_u32_le(chunk + 8);
+            have_fact = true;
+        }
+        else if (is_data) {
+            info->data_offset = (uint32_t)(pos + 8);
+            data_chunk_size = chunk_size;
+            have_data = true;
+        }
+        if (chunk_complete)
+            pos += 8 + misc_wave_align_u64(chunk_size, 2);
+        else
+            pos = bytes;
+        if (have_fmt && have_data)
+            break;
+    }
+    mac_return_error_if_true(!have_fmt || !have_data, err, MAC_NEED_MORE_DATA);
+    if (!have_fact && info->adpcm_block_align)
+        info->total_pcm_frames = ((uint64_t)data_chunk_size / info->adpcm_block_align) * info->adpcm_samples_per_block;
+    return true;
+}
+
+static bool mac_encoder_convert_read_header(mac_vfs_source_t* vfs, mac_pcm_wave_info_t* info, bool* adpcm, mac_error_t** err)
+{   
+    if (MAC_UNLIKELY(vfs->core.seek && 0 > vfs->core.seek(0, MAC_FILE_SEEK_SET, vfs))) {
+        mac_set_error_and_return(err, MAC_ERROR_OPERATION_FAILED, false);
+    }
+
+    uint32_t alloc = DEF_ENCODE_BUFF_SIZE;
+    uint8_t* buff = mac_malloc(alloc);
+    mac_return_error_if_fail(buff, err, MAC_ERROR_INSUFFICIENT_MEMORY);
+
+    uint32_t used = 0;
+    mac_error_t* e = NULL;
+    bool rev = false;
+    while (true) {
+        if (used + 16 >= alloc) {
+            uint32_t ncap = alloc + DEF_ENCODE_BUFF_SIZE;
+            uint8_t* nb = mac_realloc(buff, ncap);
+            if (MAC_UNLIKELY(!nb)) {
+                mac_set_error(err, MAC_ERROR_INSUFFICIENT_MEMORY);
+                break;
+            }
+            buff = nb;
+            alloc = ncap;
+        }
+        int64_t read = vfs->core.read(buff + used, alloc - used, vfs);
+        if (MAC_LIKELY(0 < read)) {
+            used += read;
+            if (misc_encoder_try_parse_header(buff, used, info, &e)) {
+                rev = true;
+                break;
+            }
+            if (MAC_ERROR_INVALID_INPUT_FILE == e->code && mac_encoder_convert_parse_adpcm(buff, used, info, &e)) {
+                rev = true;
+                *adpcm = true;
+                break;
+            }
+            if (!e || MAC_NEED_MORE_DATA != e->code) {
+                if (e) {
+                    mac_error_propagate(err, e);
+                    e = NULL;
+                }
+                else {
+                    mac_set_error(err, MAC_ERROR_UNDEFINED);
+                }
+                break;
+            }
+            continue;
+        }
+        if (!read)
+            break;
+        if (MAC_UNLIKELY(read < 0)) {
+            mac_set_error(err, MAC_ERROR_OPERATION_FAILED);
+            break;
+        }
+    }
+    mac_error_free(e);
+    mac_free(buff);
+    return rev;
+}
+
+static bool mac_encoder_convert_decode_adpcm(mac_encoder_convert_ctx_t* ctx, mac_pcm_wave_info_t* info, mac_error_t** err)
+{
+    if(MAC_UNLIKELY(info->adpcm_block_align && info->fmt.channels && info->total_pcm_frames)) {
+        mac_set_error_and_return(err, MAC_ERROR_INVALID_INPUT_FILE, false);
+    }
+    uint32_t align = info->fmt.block_align;
+    uint64_t bytes = info->total_pcm_frames * align;
+    if (MAC_UNLIKELY(bytes > UINT32_MAX)) {
+        mac_set_error_and_return(err, MAC_ERROR_TOO_MUCH_DATA, false);
+    }
+    
+    mac_vfs_source_t* vfs = &ctx->core;
+    if (0 > vfs->core.seek(info->data_offset, MAC_FILE_SEEK_SET, vfs)) {
+        mac_set_error_and_return(err, MAC_ERROR_OPERATION_FAILED, NULL);
+    }
+
+    uint8_t* pcm = mac_malloc(bytes);
+    uint8_t* block = mac_malloc(info->adpcm_block_align);
+    if (MAC_UNLIKELY(!(ctx->pcm && block))) {
+        mac_free(pcm);
+        mac_free(block);
+        mac_set_error_and_return(err, MAC_ERROR_INSUFFICIENT_MEMORY, false);
+    }
+    uint64_t decoded = 0;
+    while (decoded < info->total_pcm_frames) {
+        int64_t n = vfs->core.read(block, info->adpcm_block_align, vfs);
+        if (n <= 0)
+            break;
+        int got = adpcm_decode_block_ex((int16_t*)(pcm + decoded * align), block, (size_t)n, info->fmt.channels, info->adpcm_bps);
+        if (got <= 0)
+            break;
+        decoded += (uint64_t)got;
+        if ((uint64_t)got < info->adpcm_samples_per_block)
+            break;
+    }
+    mac_free(block);
+    if (!decoded) {
+        mac_free(pcm);
+        mac_set_error_and_return(err, MAC_ERROR_INVALID_INPUT_FILE, NULL);
+    }
+    info->total_pcm_frames = decoded;
+    ctx->pcm = pcm;
+    // ctx->alloc = (uint32_t)bytes;
+    return true;
+}
+
+static void* mac_encoder_convert_job(void* args)
+{
+    mac_encoder_convert_job_t* curr = (mac_encoder_convert_job_t*)args;
+    mac_encoder_convert_job_t* child = NULL;
+    mac_encoder_convert_ctx_t* ctx = curr->ctx;
+    mac_error_t* e = NULL;
+
+    if (mac_encoder_convert_cancelled(ctx, &e)) {
+        curr->err = e ? e->code : MAC_ERROR_CANCELLED;
+        mac_error_free(e);
+        goto join;
+    }
+
+    if (curr->idx + 1 < ctx->ncpu && curr->offset + curr->range * 2u < ctx->total) {
+        child = curr + 1;
+        child->ctx = ctx;
+        child->offset = curr->offset + curr->range;
+        child->range = misc_minu64(ctx->total - child->offset, curr->range);
+        child->idx = ctx->njob++;
+        // curr->next = child;
+        if (pthread_create(&child->th, NULL, mac_encoder_convert_job, child)) {
+            curr->range = ctx->total - curr->offset;
+            ctx->njob--;
+            child = NULL;
+        }
+    }
+    else {
+        curr->range = ctx->total - curr->offset;
+    }
+
+    mac_encoder_t enc = {
+        .state = E_ENCODER_STATE_PROCESS
+    };
+    memcpy(&enc, ctx, offsetof(mac_encoder_t, state));
+    uint8_t* pcm = ctx->pcm + curr->offset;
+    uint8_t* apef = mac_malloc(curr->range);
+    if (mac_encoder_push_process_frames_working(&enc, &pcm, &apef, (uint32_t*)&curr->range, &e)) {
+        curr->apef = apef;
+        goto join;
+    }
+    if (e) {
+        curr->err = e->code;
+        mac_error_free(e);
+    }
+    else
+        curr->err = MAC_ERROR_OPERATION_FAILED;
+    mac_free(apef);
+join:
+    if (child)
+        pthread_join(child->th, NULL);
     return NULL;
+}
+
+static uint8_t* mac_encoder_convert_assemble(mac_encoder_convert_ctx_t* ctx, uint32_t* bytes, mac_error_t** err)
+{
+    
+    uint8_t* rev = NULL;
+    c_byte_array_t* arr = c_byte_array_new();
+    mac_encoder_convert_job_t* job = ctx->jobs;
+    if (job->err) {
+        mac_set_error(err, job->err);
+        goto out;
+    }
+    if (!(job->apef && job->range >= 20u && memcmp(job->apef, "APEF", 4))) {
+        mac_set_error(err, MAC_ERROR_OPERATION_FAILED);
+        goto out;
+    }
+    if (!c_byte_array_append(arr, job->apef, job->range)) {
+        mac_set_error(err, MAC_ERROR_INSUFFICIENT_MEMORY);
+        goto out;
+    }
+
+    for (uint32_t i = 1; i < ctx->njob; i++) {
+        job = ctx->jobs + i;
+        if (job->err) {
+            mac_set_error(err, job->err);
+            goto out;
+        }
+        if (!(job->apef && job->range >= 20u && memcmp(job->apef, "APEF", 4))) {
+            mac_set_error(err, MAC_ERROR_OPERATION_FAILED);
+            goto out;
+        }
+        if (!c_byte_array_append(arr, job->apef + 20u, job->range - 20u)) {
+            mac_set_error(err, MAC_ERROR_INSUFFICIENT_MEMORY);
+            goto out;
+        }
+    }
+    mac_encoder_t enc = {
+        .state = E_ENCODER_STATE_PROCESS
+    };
+    memcpy(&enc, ctx, offsetof(mac_encoder_t, state));
+    *bytes = arr->len;
+    if (!mac_encoder_process_finish(&enc, arr->data, bytes, &rev, err)) {
+        mac_warning("failed to finish");
+    }
+out:
+    c_byte_array_unref(arr);
+    return rev;
+    // mac_return_error_if_fail(all, err, MAC_ERROR_INSUFFICIENT_MEMORY);
+    // if (!c_byte_array_append(all, head->apef->data, 20u)) {
+    //     c_byte_array_unref(all);
+    //     mac_set_error_and_return(err, MAC_ERROR_INSUFFICIENT_MEMORY, NULL);
+    // }
+    // for (job = head; job; job = job->next) {
+    //     if (job->apef->len > 20u && !c_byte_array_append(all, job->apef->data + 20u, job->apef->len - 20u)) {
+    //         c_byte_array_unref(all);
+    //         mac_set_error_and_return(err, MAC_ERROR_INSUFFICIENT_MEMORY, NULL);
+    //     }
+    // }
+    // fin = head->enc;
+    // mac_return_error_if_fail(fin, err, MAC_ERROR_OPERATION_FAILED);
+    // n = all->len;
+    // if (!mac_encoder_process_finish(fin, all->data, &n, &ape, err)) {
+    //     c_byte_array_unref(all);
+    //     return NULL;
+    // }
+    // c_byte_array_unref(all);
+    // *bytes = n;
+    // return ape;
+}
+
+static void mac_encoder_convert_cleanup(mac_encoder_convert_ctx_t* ctx)
+{
+    uint32_t i;
+    if (MAC_UNLIKELY(!ctx)) return;
+    if (ctx->jobs) {
+        for (uint32_t i = 0; i < ctx->njob; i++) {
+            if (ctx->jobs[i].apef)
+                mac_free(ctx->jobs[i].apef);
+        }
+    }
+    
+    mac_free((void*)ctx->pcm);
+    mac_vfs_source_destroy(&ctx->core);
 }
 
 #pragma endregion // encoder_convert
@@ -948,8 +1296,14 @@ static bool mac_encoder_init_config(mac_encoder_t* enc, const mac_wavefmt_t* fmt
         enc->cfg.pcm_format.avg_bytes_per_sec = rate;
     mac_return_error_if_true(enc->cfg.pcm_format.avg_bytes_per_sec != rate, err, MAC_ERROR_INVALID_INPUT_FILE);
 
-    if (MAC_UNLIKELY(!enc->cfg.samples_per_block))
-        enc->cfg.samples_per_block = MAC_ENCODE_DEFAULT_SAMPLES_PER_BLOCK;
+    if (MAC_UNLIKELY(!enc->cfg.samples_per_block)) {
+        mac_encode_levels_e level = enc->compression_level;// ? enc->compression_level : MAC_ENCODE_LEVEL_HIGH;
+        if (MAC_ENCODE_LEVEL_FAST != level && MAC_ENCODE_LEVEL_NORMAL != level && MAC_ENCODE_LEVEL_HIGH != level && MAC_ENCODE_LEVEL_EXTRA != level && MAC_ENCODE_LEVEL_INSANE != level) {
+            level = MAC_ENCODE_LEVEL_HIGH;
+            enc->compression_level = level;
+        }
+        enc->cfg.samples_per_block = mac_frame_blocks_per_frame((uint16_t)level);
+    }
     if (MAC_UNLIKELY(!enc->cfg.adpcm_bps))
         enc->cfg.adpcm_bps = MAC_ENCODE_DEFAULT_ADPCM_BPS;
     mac_return_error_if_true(2 > enc->cfg.adpcm_bps || 5 < enc->cfg.adpcm_bps, err, MAC_ERROR_INVALID_INPUT_FILE);
@@ -974,17 +1328,33 @@ static bool mac_encoder_init_from_wave(mac_encoder_t* enc, const mac_pcm_wave_in
     return true;
 }
 
+static bool mac_encoder_pcm_ready(const mac_wavefmt_t* fmt)
+{
+    return fmt
+        && MAC_WAVE_TYPE_PCM == fmt->format
+        && fmt->channels
+        && fmt->samples_per_sec
+        && fmt->bits_per_sample;
+}
+
 static bool mac_encoder_init_core(mac_encoder_t* enc, const mac_encoder_config_t* cfg, mac_error_t** err) {
     if (cfg) {
         memcpy(&enc->cfg, cfg, sizeof(mac_encoder_config_t));
-        /* cfg->level is the only knob from the user; carry it into the
-         * internal `compression_level` slot before anything else consumes it.
-         * `ensure_ape_builder` keeps a lazy "if 0 -> NORMAL" fallback so
-         * callers that don't set level still get the historical default. */
         enc->compression_level = cfg->level;
-        if (MAC_UNLIKELY(!mac_encoder_init_config(enc, &cfg->pcm_format, err)))
-            return false;
-        enc->state = E_ENCODER_STATE_WORKING;
+        if (!enc->cfg.samples_per_block) {
+            mac_encode_levels_e level = enc->compression_level ? enc->compression_level : MAC_ENCODE_LEVEL_NORMAL;
+            enc->cfg.samples_per_block = mac_frame_blocks_per_frame((uint16_t)level);
+        }
+        if (mac_encoder_pcm_ready(&cfg->pcm_format)) {
+            if (MAC_UNLIKELY(!mac_encoder_init_config(enc, &cfg->pcm_format, err)))
+                return false;
+            enc->state = E_ENCODER_STATE_WORKING;
+        }
+        else {
+            if (!enc->cfg.adpcm_bps)
+                enc->cfg.adpcm_bps = MAC_ENCODE_DEFAULT_ADPCM_BPS;
+            enc->state = E_ENCODER_STATE_PREPARE;
+        }
     }
     else {
         enc->cfg.samples_per_block = MAC_ENCODE_DEFAULT_SAMPLES_PER_BLOCK;
@@ -1001,7 +1371,7 @@ static bool mac_encoder_init_core(mac_encoder_t* enc, const mac_encoder_config_t
 static mac_encoder_t* mac_encoder_init_push(mac_encoder_t* enc, const mac_encoder_config_t* cfg, mac_error_t** err) {
     mac_return_val_if_fail(enc, NULL);
     if (MAC_LIKELY(mac_encoder_init_core(enc, cfg, err))) {
-        if (cfg)
+        if (E_ENCODER_STATE_WORKING == enc->state)
             enc->handle.submit = mac_encoder_push_submit_blocks_working;
         else
             enc->handle.submit = mac_encoder_push_submit_blocks_prepare;
@@ -1018,7 +1388,7 @@ static mac_encoder_t* mac_encoder_init_pull(mac_encoder_t* enc, const mac_encode
         goto out;
     }
     if (MAC_LIKELY(mac_encoder_init_core(enc, cfg, err))) {
-        if (cfg)
+        if (E_ENCODER_STATE_WORKING == enc->state)
             enc->handle.submit = mac_encoder_pull_submit_blocks_working;
         else
             enc->handle.submit = mac_encoder_pull_submit_blocks_prepare;
@@ -1038,6 +1408,7 @@ void MAC_API mac_encoder_free(mac_encoder_t* enc)
 {
     if (MAC_UNLIKELY(!enc)) return;
     mac_encoder_pull_free(enc->pull);
+    mac_encoder_reset_core(enc);
     c_byte_array_unref(enc->sink);
     mac_free(enc);
 }
@@ -1093,36 +1464,95 @@ mac_encoder_t* MAC_API mac_encoder_new()
     return mac_encoder_new_full(NULL, NULL, NULL, NULL);
 }
 
-//
-//  高级 api 
-//  输入 wav 文件路径，支持 adpcm
-//  输出 ape blob
-uint8_t* MAC_API mac_encoder_convert(const char* pin, mac_encode_levels_e level, mac_cancellable_t* cancellable, uint32_t* bytes, mac_error_t** err) {
+uint8_t* MAC_API mac_encoder_convert(const char* pin, mac_encode_levels_e level, mac_cancellable_t* cancellable, uint32_t* bytes, mac_error_t** err) 
+{
     if (MAC_UNLIKELY(!(pin && bytes))) {
         mac_set_error_and_return(err, MAC_ERROR_BAD_PARAMETER, NULL);
     }
-    mac_encoder_t enc = {
-        .compression_level = level,
-    };
-    uint32_t max_jobs = misc_get_hardware_concurrency() - 1;
-    mac_encoder_convert_job_t* job = mac_malloc0(sizeof(mac_encoder_convert_job_t) * max_jobs);
-    job->core.path = pin;
-    job->enc = &enc;
-    job->idx = max_jobs;
-    enc.pull = mac_encoder_pull_new((mac_data_source_t*)&job, &job);
-    mac_vfs_source_init(&job->core, pin);
-    mac_encoder_pull_process_frames_working(&enc, NULL, &job->sink, (uint32_t*)&job->bytes, err);
-// todo
-// 按帧切开最多不超过cpu核心数量的线程数，每个线程最少处理大约 10s， 例如 job.range = 441000
-    job->th = pthread_create(NULL, NULL, mac_encoder_convert_job, job);
+    if (MAC_UNLIKELY(mac_cancellable_set_error_if_cancelled(cancellable, err)))
+        return NULL;
 
-    pthread_join(job->th, NULL);
-// todo 拼接所有 ape 帧
-    uint8_t* ret = job->sink;
-    *bytes = job->bytes;
-    mac_vfs_source_destroy(&job->core);
-    mac_free(job);
-    return ret;
+    mac_encoder_convert_ctx_t ctx = {
+        .compression_level = level,
+        .njob = 1,
+        .cancel = cancellable
+    };
+    mac_pcm_wave_info_t info = {0};
+    if (MAC_UNLIKELY(!mac_vfs_source_init(&ctx.core, pin))) {
+        mac_set_error_and_return(err, MAC_ERROR_INVALID_INPUT_FILE, NULL);
+    }
+
+    bool adpcm = false;
+    if (!mac_encoder_convert_read_header(&ctx.core, &info, &adpcm, err)) {
+        mac_vfs_source_destroy(&ctx.core);
+        return NULL;
+    }
+
+    if (!info.total_pcm_frames) {
+        mac_encoder_convert_cleanup(&ctx);
+        mac_set_error_and_return(err, MAC_ERROR_NO_DATA, NULL);
+    }
+
+    if (!mac_encoder_init_config((mac_encoder_t*)&ctx, &info.fmt, err)) {
+        mac_encoder_convert_cleanup(&ctx);
+        return NULL;
+    }
+    
+    if (!(ctx.cfg.samples_per_block && ctx.cfg.pcm_format.block_align)) {
+        mac_encoder_convert_cleanup(&ctx);
+        mac_set_error_and_return(err, MAC_ERROR_INVALID_OPERATION, NULL);
+    }
+    
+    if (adpcm) {
+        if (!mac_encoder_convert_decode_adpcm(&ctx, &info, err)) {
+            mac_vfs_source_destroy(&ctx.core);
+            return NULL;
+        }
+    }
+    else {
+        int64_t alloc = ctx.core.core.query(&ctx.core);
+        if (MAC_UNLIKELY(0 > alloc)) {
+            if (MAC_LIKELY(0 <= ctx.core.core.seek(0, MAC_FILE_SEEK_END, &ctx.core))) {
+                alloc = ctx.core.core.seek(0, MAC_FILE_SEEK_SET, &ctx.core);
+            }
+        }
+        if (alloc < info.data_offset) {
+            mac_vfs_source_destroy(&ctx.core);
+            mac_set_error_and_return(err, MAC_ERROR_INVALID_INPUT_FILE, NULL);
+        }
+        ctx.core.core.seek(info.data_offset, MAC_FILE_SEEK_SET, &ctx.core);
+        ctx.pcm = mac_malloc(alloc);
+        alloc = ctx.core.core.read(ctx.pcm, alloc, &ctx.core);
+    }
+
+    // uint32_t secs = info.total_pcm_frames / info.fmt.samples_per_sec;
+    // uint32_t njob = 1;
+    ctx.ncpu = misc_get_cpu_count();
+    ctx.jobs = mac_malloc0(sizeof(mac_encoder_convert_job_t) * ctx.ncpu);
+    if (MAC_UNLIKELY(!ctx.jobs)) {
+        mac_encoder_convert_cleanup(&ctx);
+        mac_set_error_and_return(err, MAC_ERROR_INSUFFICIENT_MEMORY, NULL);
+    }
+
+    ctx.offset = info.data_offset;
+    ctx.total = info.total_pcm_frames;
+    ctx.range = ((uint64_t)ctx.cfg.pcm_format.samples_per_sec * 11u / ctx.cfg.samples_per_block) * ctx.cfg.samples_per_block;
+    ctx.jobs->range = (ctx.total + ctx.ncpu - 1u) / ctx.ncpu;
+    ctx.jobs->range = ((ctx.jobs->range + ctx.cfg.samples_per_block - 1u) / ctx.cfg.samples_per_block) * ctx.cfg.samples_per_block;
+    if (ctx.jobs->range > ctx.range)
+        ctx.range = ctx.jobs->range;
+    if (ctx.range > info.total_pcm_frames)
+        ctx.range = info.total_pcm_frames;
+    ctx.jobs->range = ctx.range;
+    ctx.jobs->ctx = &ctx;
+    if (pthread_create(&ctx.jobs->th, NULL, mac_encoder_convert_job, ctx.jobs)) {
+        mac_encoder_convert_cleanup(&ctx);
+        mac_set_error_and_return(err, MAC_ERROR_OPERATION_FAILED, NULL);
+    }
+    pthread_join(ctx.jobs->th, NULL);
+    uint8_t* ape = mac_encoder_convert_assemble(&ctx, bytes, err);
+    mac_encoder_convert_cleanup(&ctx);
+    return ape;
 }
 
 
@@ -1187,7 +1617,7 @@ bool MAC_API mac_encoder_submit_frames(mac_encoder_t* enc, uint8_t** pcm, const 
 bool MAC_API mac_encoder_submit_finish(mac_encoder_t* enc, const uint8_t* blob, uint32_t* bytes, uint8_t** output, mac_error_t** err)
 {
     mac_return_error_if_fail(enc && bytes, err, MAC_ERROR_BAD_PARAMETER);
-    mac_return_error_if_true(E_ENCODER_STATE_WORKING < enc->state, err, MAC_ERROR_INVALID_OPERATION);
+    mac_return_error_if_true(E_ENCODER_STATE_PROCESS == enc->state, err, MAC_ERROR_INVALID_OPERATION);
     if (enc->pull)
         return mac_encoder_pull_finish(enc, bytes, output, err);
     return mac_encoder_push_finish(enc, blob, bytes, output, err);
@@ -1200,10 +1630,10 @@ bool MAC_API mac_encoder_submit_finish(mac_encoder_t* enc, const uint8_t* blob, 
  *   - 其他状态（DONE）→ INVALID_OPERATION（submit/finish 与 process 互斥）。 */
 bool MAC_API mac_encoder_process_frames(mac_encoder_t* enc, uint8_t** pcm, uint8_t** ape, uint32_t* bytes, mac_error_t** err)
 {
-    mac_return_error_if_fail(enc && pcm && *pcm && ape && *ape && bytes && *bytes, err, MAC_ERROR_BAD_PARAMETER);
-    mac_return_error_if_true(enc->state && E_ENCODER_STATE_PROCESS != enc->state, err, MAC_ERROR_INVALID_OPERATION);
-
-    if (MAC_UNLIKELY(!enc->state)) {
+    mac_return_error_if_fail(enc && ape && *ape && bytes && *bytes, err, MAC_ERROR_BAD_PARAMETER);
+    if (!enc->pull)
+        mac_return_error_if_fail(pcm && *pcm, err, MAC_ERROR_BAD_PARAMETER);
+    if (E_ENCODER_STATE_PREPARE == enc->state || E_ENCODER_STATE_WORKING == enc->state) {
         if (enc->pull)
             return mac_encoder_pull_process_frames_prepare(enc, pcm, ape, bytes, err);
         return mac_encoder_push_process_frames_prepare(enc, pcm, ape, bytes, err);
@@ -1291,11 +1721,24 @@ out:
 }
 
 void MAC_API mac_encoder_reset(mac_encoder_t* enc) {
+    mac_encode_levels_e level;
     if (MAC_UNLIKELY(!enc)) return;
     mac_free(c_byte_array_steal(enc->sink, NULL));
     mac_encoder_reset_core(enc);
+    level = enc->compression_level;
     memset(&enc->cfg, 0, sizeof(mac_encoder_config_t));
+    enc->compression_level = level;
+    enc->cfg.samples_per_block = mac_frame_blocks_per_frame((uint16_t)(level ? level : MAC_ENCODE_LEVEL_NORMAL));
+    enc->cfg.adpcm_bps = MAC_ENCODE_DEFAULT_ADPCM_BPS;
+    enc->frames = 0;
     enc->state = E_ENCODER_STATE_PREPARE;
+    if (enc->pull) {
+        enc->handle.submit = mac_encoder_pull_submit_blocks_prepare;
+        enc->pull->prev = 0;
+    }
+    else {
+        enc->handle.submit = mac_encoder_push_submit_blocks_prepare;
+    }
 }
 
 #pragma endregion // encoder
