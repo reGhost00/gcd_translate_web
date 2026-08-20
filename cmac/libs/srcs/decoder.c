@@ -75,25 +75,25 @@ typedef union _mac_decode_handle {
 } mac_decode_handle_u;
 
 typedef struct _mac_decoder {
+// 以下成员兼容 mac_decoder_convert_ctx_t
     wave_info_t wave;
     mac_ape_info_t ape_info;
+    uint8_t* buff;            // scratch PCM output per frame
+    uint32_t allocated;
+    mac_decoder_state_e state;
+// 兼容 mac_decoder_convert_ctx_t 结束
     mac_decode_handle_u handle;
     c_byte_array_t* sink;
     mac_decoder_pull_t* pull;
 
-    uint8_t* buff;            // scratch PCM output per frame
-
-    uint32_t allocated;
-    uint32_t data_offset;
-
     // mac_decoder_api_mode_e mode;
     /* APE container metadata only (seek table owned). No raw APE cache. */
     uint64_t frames;
+    uint32_t data_offset;
     uint32_t ape_file_pos;   // absolute file offset of current user window base
     uint32_t ape_frame_idx;
     uint32_t ape_leftover_bytes;
     uint8_t ape_leftover[3];
-    mac_decoder_state_e state;
     atomic_uint_fast32_t ref;
 } mac_decoder_t;
 
@@ -108,16 +108,16 @@ typedef struct _mac_decoder_convert_job {
 } mac_decoder_convert_job_t;
 
 typedef struct _mac_decoder_convert_ctx {
+// 以下成员兼容 mac_decoder_convert_ctx_t
     wave_info_t wave;
     mac_ape_info_t ape_info;
-    uint32_t ncpu;
-    uint32_t njob;
+    uint8_t *ape;
+    uint32_t ape_bytes, pcm_bytes;//(state)
+// 兼容 mac_decoder_convert_ctx_t 结束
+    uint8_t *pcm;
     mac_vfs_source_t core;
-    uint8_t* ape;
-    uint32_t ape_bytes;
-    uint8_t* pcm;
-    uint32_t pcm_bytes;
     uint64_t total, range;
+    uint32_t ncpu, njob;
     mac_cancellable_t* cancel;
     mac_decoder_convert_job_t* jobs;
 } mac_decoder_convert_ctx_t;
@@ -1786,14 +1786,12 @@ static void mac_decoder_convert_cleanup(mac_decoder_convert_ctx_t* ctx)
 {
     if (MAC_UNLIKELY(!ctx)) return;
     mac_free(ctx->jobs);
-    ctx->jobs = NULL;
     mac_free(ctx->ape);
-    ctx->ape = NULL;
     mac_free(ctx->pcm);
-    ctx->pcm = NULL;
     mac_ape_info_free(&ctx->ape_info);
-    memset(&ctx->ape_info, 0, sizeof(ctx->ape_info));
     mac_vfs_source_destroy(&ctx->core);
+    memset(ctx, 0, offsetof(mac_decoder_convert_ctx_t, core));
+    ctx->jobs = NULL;
 }
 
 #pragma endregion // decoder_convert
@@ -1888,30 +1886,22 @@ uint8_t* MAC_API mac_decoder_convert(const char* pin, mac_cancellable_t* cancell
         mac_set_error_and_return(err, MAC_ERROR_INVALID_INPUT_FILE, NULL);
     }
     ctx.ape_bytes = (uint32_t)got;
-
-    mac_decoder_t probe = {0};
-    if (!mac_decoder_ensure_ape_parsed(&probe, ctx.ape, ctx.ape_bytes, err)) {
-        mac_ape_info_free(&probe.ape_info);
-        mac_free(probe.buff);
+    if (!mac_decoder_ensure_ape_parsed((mac_decoder_t*)&ctx, ctx.ape, ctx.ape_bytes, err)) {
         mac_decoder_convert_cleanup(&ctx);
         return NULL;
     }
-    ctx.wave = probe.wave;
-    ctx.ape_info = probe.ape_info;
-    memset(&probe.ape_info, 0, sizeof(probe.ape_info));
-    mac_free(probe.buff);
     if (MAC_UNLIKELY(!ctx.ape_info.total_frames || !ctx.ape_info.blocks_per_frame || !ctx.ape_info.seek_table64
         || !ctx.wave.pcm_format.block_align || !ctx.wave.total_pcm_frames)) {
         mac_decoder_convert_cleanup(&ctx);
         mac_set_error_and_return(err, MAC_ERROR_INVALID_INPUT_FILE, NULL);
     }
-
     uint32_t align = ctx.wave.pcm_format.block_align;
     uint64_t pcm_bytes_u64 = ctx.wave.total_pcm_frames * (uint64_t)align;
     if (MAC_UNLIKELY(pcm_bytes_u64 > UINT32_MAX)) {
         mac_decoder_convert_cleanup(&ctx);
         mac_set_error_and_return(err, MAC_ERROR_TOO_MUCH_DATA, NULL);
     }
+
     ctx.pcm_bytes = (uint32_t)pcm_bytes_u64;
     ctx.pcm = mac_malloc(ctx.pcm_bytes);
     if (MAC_UNLIKELY(!ctx.pcm)) {
@@ -1927,7 +1917,6 @@ uint8_t* MAC_API mac_decoder_convert(const char* pin, mac_cancellable_t* cancell
         mac_decoder_convert_cleanup(&ctx);
         mac_set_error_and_return(err, MAC_ERROR_INSUFFICIENT_MEMORY, NULL);
     }
-
     ctx.total = ctx.ape_info.total_frames;
     uint32_t bpf = ctx.ape_info.blocks_per_frame;
     uint32_t rate = ctx.wave.pcm_format.samples_per_sec;
@@ -1939,9 +1928,7 @@ uint8_t* MAC_API mac_decoder_convert(const char* pin, mac_cancellable_t* cancell
         ctx.range = even;
     if (ctx.range > ctx.total)
         ctx.range = ctx.total;
-    ctx.jobs->offset = 0;
     ctx.jobs->range = ctx.range;
-    ctx.jobs->idx = 0;
     ctx.jobs->ctx = &ctx;
     if (pthread_create(&ctx.jobs->th, NULL, mac_decoder_convert_job, ctx.jobs)) {
         mac_decoder_convert_cleanup(&ctx);
