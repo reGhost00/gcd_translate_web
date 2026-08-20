@@ -157,4 +157,10 @@ mac_misc_free(ape);
 命令行：`convert.cli [-level fast|normal|high|extra|insane] [file.wav ...]`
 无参数时弹出文件选择框。输出写在同目录、后缀换成 `.ape`。
 
-`mac_decoder_convert` 尚未实现。
+`mac_decoder_convert` 把一条 `.ape` 解成可直接落盘的 PCM16 WAV blob。按 seek 表切段，约 10 s 一段、不超过 CPU 核数起线程。
+
+```c
+uint8_t* wav = mac_decoder_convert("in.ape", NULL, &n, &err);
+```
+
+命令行：`convert.cli` 按后缀双向转换（`.wav` → `.ape`，`.ape` → `.wav`）。

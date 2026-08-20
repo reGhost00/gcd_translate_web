@@ -1,6 +1,4 @@
-/* convert.cli.c — minimal command-line tool: encode WAV / ADPCM-WAV
- * files into APE format, dropping the output next to each input with
- * the .ape extension.
+/* convert.cli.c — encode WAV / ADPCM-WAV to APE, or decode APE to WAV.
  *
  * Usage:
  *     convert.cli [-level fast|normal|high|extra|insane] [file...]
@@ -8,8 +6,8 @@
  *     convert.cli -i                 # same as the no-args form
  *
  * Each input path can be a file or a directory (the latter is walked
- * for *.wav). Output is always written to a sibling `.ape` file
- * (in-place under the same directory).
+ * for *.wav / *.ape). Output is written next to the input with the
+ * matching opposite suffix.
  */
 
 #define _CRT_SECURE_NO_WARNINGS 1
@@ -23,6 +21,10 @@
 
 #include "cmac.h"
 #include "tinyfiledialogs.h"
+
+#ifndef _WIN32
+#include <glob.h>
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -65,32 +67,37 @@ static mac_encode_levels_e parse_level(const char* s)
     return MAC_ENCODE_LEVEL_NORMAL;
 }
 
-static int has_wav_ext(const char* path)
+static int has_ext(const char* path, const char* ext)
 {
     const char* dot = strrchr(path, '.');
-    if (!dot || !dot[1]) return 0;
-    return (tolower((unsigned char)dot[1]) == 'w'
-         && tolower((unsigned char)dot[2]) == 'a'
-         && tolower((unsigned char)dot[3]) == 'v'
-         && dot[4] == 0);
+    size_t n;
+    if (!dot || !dot[1] || !ext) return 0;
+    n = strlen(ext);
+    for (size_t i = 0; i < n; i++) {
+        if (!dot[1 + i] || tolower((unsigned char)dot[1 + i]) != ext[i])
+            return 0;
+    }
+    return dot[1 + n] == 0;
 }
 
-/* Replace ".wav" suffix with ".ape" in-place. Returns the input
- * buffer (or a static fallback ".ape" if there's no .wav suffix). */
 static const char* derive_output_path(const char* in_path, char* scratch, size_t scratch_size)
 {
     size_t n = strlen(in_path);
-    if (n < 4 || !has_wav_ext(in_path)) {
-        snprintf(scratch, scratch_size, "%s.ape", in_path);
+    const char* repl = NULL;
+    if (n >= 4 && has_ext(in_path, "wav"))
+        repl = "ape";
+    else if (n >= 4 && has_ext(in_path, "ape"))
+        repl = "wav";
+    if (!repl) {
+        snprintf(scratch, scratch_size, "%s.wav", in_path);
         return scratch;
     }
     if (n + 4 >= scratch_size) {
-        /* fall back to .ape appended without trimming */
-        snprintf(scratch, scratch_size, "%s.ape", in_path);
+        snprintf(scratch, scratch_size, "%s.%s", in_path, repl);
         return scratch;
     }
-    memcpy(scratch, in_path, n - 3);   /* drop ".wav" */
-    memcpy(scratch + (n - 3), "ape", 4);   /* append "ape" + NUL */
+    memcpy(scratch, in_path, n - 3);
+    memcpy(scratch + (n - 3), repl, 4);
     return scratch;
 }
 
@@ -119,42 +126,52 @@ static bool process_one(const char* in_path, mac_encode_levels_e level)
 {
     mac_error_t* err = NULL;
     uint32_t n = 0;
-    uint8_t* ape;
+    uint8_t* blob = NULL;
     char scratch[2048];
     const char* out;
+    int encode;
 
     fprintf(stdout, "%s -> ", in_path);
     fflush(stdout);
 
-    ape = mac_encoder_convert(in_path, level, NULL, &n, &err);
-    if (!ape) {
+    if (has_ext(in_path, "wav"))
+        encode = 1;
+    else if (has_ext(in_path, "ape"))
+        encode = 0;
+    else {
+        fprintf(stdout, "SKIP (not wav/ape)\n");
+        return false;
+    }
+
+    if (encode)
+        blob = mac_encoder_convert(in_path, level, NULL, &n, &err);
+    else
+        blob = mac_decoder_convert(in_path, NULL, &n, &err);
+    if (!blob) {
         fprintf(stdout, "FAILED\n");
         if (err)
             mac_error_print_and_free(err);
         return false;
     }
     out = derive_output_path(in_path, scratch, sizeof(scratch));
-    if (!write_file(out, ape, n)) {
-        mac_misc_free(ape);
+    if (!write_file(out, blob, n)) {
+        mac_misc_free(blob);
         return false;
     }
-    mac_misc_free(ape);
+    mac_misc_free(blob);
     fprintf(stdout, "%s (%u bytes)\n", out, n);
     return true;
 }
 
-/* Open the system file picker (tinyfiledialogs, same as player.c) and
- * encode every selected *.wav into a sibling .ape. Multi-select paths
- * come back joined by '|'; returns the number of files converted. */
 static int process_dialog_selection(mac_encode_levels_e level)
 {
-    const char* filter[] = { "*.wav" };
-    const char* sel = tinyfd_openFileDialog("Select WAV file(s) to convert",
-                                            NULL, 1, filter, "WAV / ADPCM-WAV",
-                                            1 /* allowMultiSelect */);
-    if (!sel) return 0; /* user cancelled */
+    const char* filter[] = { "*.wav", "*.ape" };
+    const char* sel = tinyfd_openFileDialog("Select WAV / APE file(s)",
+                                            NULL, 2, filter, "WAV / APE",
+                                            1);
+    if (!sel) return 0;
 
-    int n_ok = 0, n_wav = 0;
+    int n_ok = 0, n_in = 0;
     const char* s = sel;
     while (*s) {
         const char* end = strchr(s, '|');
@@ -165,16 +182,16 @@ static int process_dialog_selection(mac_encode_levels_e level)
             if (path) {
                 memcpy(path, s, len);
                 path[len] = '\0';
-                if (has_wav_ext(path)) {
+                if (has_ext(path, "wav") || has_ext(path, "ape")) {
                     if (process_one(path, level)) n_ok++;
-                    n_wav++;
+                    n_in++;
                 }
                 free(path);
             }
         }
         s = *end ? end + 1 : end;
     }
-    fprintf(stderr, "%d/%d wav files ok\n", n_ok, n_wav);
+    fprintf(stderr, "%d/%d files ok\n", n_ok, n_in);
     return n_ok;
 }
 
@@ -194,13 +211,12 @@ static int is_dir(const char* path)
 #endif
 }
 
-/* Walk a directory non-recursively, processing every *.wav. */
-static int process_dir(const char* dir, mac_encode_levels_e level)
-{
-    int n_files = 0, n_ok = 0;
 #ifdef _WIN32
+static int process_dir_ext(const char* dir, const char* ext, mac_encode_levels_e level, int* n_files)
+{
     char pattern[1024];
-    snprintf(pattern, sizeof(pattern), "%s\\*.wav", dir);
+    int n_ok = 0;
+    snprintf(pattern, sizeof(pattern), "%s\\*.%s", dir, ext);
     {
         wchar_t* wpattern = utf8_to_wide(pattern);
         WIN32_FIND_DATAW fd;
@@ -222,20 +238,33 @@ static int process_dir(const char* dir, mac_encode_levels_e level)
             snprintf(full, sizeof(full), "%s\\%s", dir, name);
             free(name);
             if (process_one(full, level)) n_ok++;
-            n_files++;
+            (*n_files)++;
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
+    return n_ok;
+}
+#endif
+
+static int process_dir(const char* dir, mac_encode_levels_e level)
+{
+    int n_files = 0, n_ok = 0;
+#ifdef _WIN32
+    n_ok += process_dir_ext(dir, "wav", level, &n_files);
+    n_ok += process_dir_ext(dir, "ape", level, &n_files);
 #else
-    char pattern[2048];
-    snprintf(pattern, sizeof(pattern), "%s/*.wav", dir);
-    glob_t g = {0};
-    if (glob(pattern, 0, NULL, &g) == 0) {
-        for (size_t k = 0; k < g.gl_pathc; k++) {
-            if (process_one(g.gl_pathv[k], level)) n_ok++;
-            n_files++;
+    const char* exts[] = { "wav", "ape" };
+    for (int e = 0; e < 2; e++) {
+        char pattern[2048];
+        snprintf(pattern, sizeof(pattern), "%s/*.%s", dir, exts[e]);
+        glob_t g = {0};
+        if (glob(pattern, 0, NULL, &g) == 0) {
+            for (size_t k = 0; k < g.gl_pathc; k++) {
+                if (process_one(g.gl_pathv[k], level)) n_ok++;
+                n_files++;
+            }
+            globfree(&g);
         }
-        globfree(&g);
     }
 #endif
     fprintf(stderr, "%s: %d/%d files ok\n", dir, n_ok, n_files);
@@ -247,9 +276,9 @@ static void usage(const char* prog)
     fprintf(stderr,
         "usage: %s [-level fast|normal|high|extra|insane] [file...]\n"
         "  with no args, opens the system file picker (tinyfiledialogs)\n"
-        "  -level  L  compression level (default normal)\n"
-        "  file    .wav input. Output is written next to each input\n"
-        "          with the .wav suffix replaced by .ape.\n",
+        "  -level  L  compression level for WAV->APE (default normal)\n"
+        "  file    .wav encodes to sibling .ape; .ape decodes to sibling .wav\n"
+        "          directories are walked for both suffixes.\n",
         prog);
 }
 
@@ -276,7 +305,6 @@ int main(int argc, char** argv)
             fprintf(stderr, "unknown option '%s'\n", argv[a]);
             usage(argv[0]); return 1;
         }
-        /* move to a temp argv */
         argv[positional_count + 1] = argv[a];
         positional_count++;
     }
@@ -284,7 +312,6 @@ int main(int argc, char** argv)
     argc = positional_count + 1;
 
     if (positional_count == 0 || i_mode) {
-        /* No file arguments: fall back to the system file picker. */
         int ok = process_dialog_selection(level);
         return ok > 0 ? 0 : 1;
     }

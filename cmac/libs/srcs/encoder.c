@@ -125,15 +125,11 @@ typedef struct _mac_encoder {
 typedef struct _mac_encoder_convert_ctx mac_encoder_convert_ctx_t;
 
 typedef struct _mac_encoder_convert_job {
-    // mac_vfs_source_t core;
-    // struct _mac_encoder_convert_job* next;
     mac_encoder_convert_ctx_t* ctx;
-    // mac_encoder_t* enc;
     pthread_t th;
-    // uint64_t offset, range, remain;
     uint8_t* apef;
+    uint32_t apef_bytes, idx;
     uint64_t offset, range;
-    uint32_t idx;
     mac_error_code_e err;
 } mac_encoder_convert_job_t;
 
@@ -147,7 +143,6 @@ typedef struct _mac_encoder_convert_ctx {
     uint32_t offset;
     mac_vfs_source_t core;
     uint8_t* pcm;
-    // uint32_t offset, range;
     uint64_t total, range;
     mac_cancellable_t* cancel;
     mac_encoder_convert_job_t* jobs;
@@ -1097,7 +1092,7 @@ static bool mac_encoder_convert_read_header(mac_vfs_source_t* vfs, mac_pcm_wave_
 
 static bool mac_encoder_convert_decode_adpcm(mac_encoder_convert_ctx_t* ctx, mac_pcm_wave_info_t* info, mac_error_t** err)
 {
-    if(MAC_UNLIKELY(info->adpcm_block_align && info->fmt.channels && info->total_pcm_frames)) {
+    if (MAC_UNLIKELY(!(info->adpcm_block_align && info->fmt.channels && info->total_pcm_frames))) {
         mac_set_error_and_return(err, MAC_ERROR_INVALID_INPUT_FILE, false);
     }
     uint32_t align = info->fmt.block_align;
@@ -1113,7 +1108,7 @@ static bool mac_encoder_convert_decode_adpcm(mac_encoder_convert_ctx_t* ctx, mac
 
     uint8_t* pcm = mac_malloc(bytes);
     uint8_t* block = mac_malloc(info->adpcm_block_align);
-    if (MAC_UNLIKELY(!(ctx->pcm && block))) {
+    if (MAC_UNLIKELY(!(pcm && block))) {
         mac_free(pcm);
         mac_free(block);
         mac_set_error_and_return(err, MAC_ERROR_INSUFFICIENT_MEMORY, false);
@@ -1154,13 +1149,12 @@ static void* mac_encoder_convert_job(void* args)
         goto join;
     }
 
-    if (curr->idx + 1 < ctx->ncpu && curr->offset + curr->range * 2u < ctx->total) {
+    if (curr->idx + 1 < ctx->ncpu && curr->offset + curr->range + ctx->range < ctx->total) {
         child = curr + 1;
         child->ctx = ctx;
         child->offset = curr->offset + curr->range;
-        child->range = misc_minu64(ctx->total - child->offset, curr->range);
+        child->range = misc_minu64(ctx->total - child->offset, ctx->range);
         child->idx = ctx->njob++;
-        // curr->next = child;
         if (pthread_create(&child->th, NULL, mac_encoder_convert_job, child)) {
             curr->range = ctx->total - curr->offset;
             ctx->njob--;
@@ -1175,10 +1169,38 @@ static void* mac_encoder_convert_job(void* args)
         .state = E_ENCODER_STATE_PROCESS
     };
     memcpy(&enc, ctx, offsetof(mac_encoder_t, state));
-    uint8_t* pcm = ctx->pcm + curr->offset;
-    uint8_t* apef = mac_malloc(curr->range);
-    if (mac_encoder_push_process_frames_working(&enc, &pcm, &apef, (uint32_t*)&curr->range, &e)) {
+    uint32_t align = enc.cfg.pcm_format.block_align;
+    uint32_t spb = enc.cfg.samples_per_block;
+    if (MAC_UNLIKELY(!align || !spb || !ctx->pcm)) {
+        curr->err = MAC_ERROR_INVALID_OPERATION;
+        goto join;
+    }
+    if (curr->offset > ctx->total) {
+        curr->err = MAC_ERROR_INVALID_OPERATION;
+        goto join;
+    }
+    if (curr->offset + curr->range > ctx->total)
+        curr->range = ctx->total - curr->offset;
+    uint8_t* pcm = ctx->pcm + curr->offset * (uint64_t)align;
+    uint32_t pcm_frames = (uint32_t)curr->range;
+    /* Upper bound on encoded output: each PCM frame's raw byte count plus
+     * an 8-byte per-frame prefix. Encoded bodies for high-entropy audio
+     * can in theory reach raw PCM size, so this is a safe ceiling. */
+    uint32_t approx_frames = pcm_frames / spb + 2u;
+    uint64_t alloc_u64 = (uint64_t)pcm_frames * align + (uint64_t)approx_frames * 8u;
+    if (MAC_UNLIKELY(alloc_u64 > UINT32_MAX)) {
+        curr->err = MAC_ERROR_TOO_MUCH_DATA;
+        goto join;
+    }
+    uint8_t* apef = mac_malloc(alloc_u64);
+    if (MAC_UNLIKELY(!apef)) {
+        curr->err = MAC_ERROR_INSUFFICIENT_MEMORY;
+        goto join;
+    }
+    uint32_t pcm_bytes = pcm_frames * align;
+    if (mac_encoder_push_process_frames_working(&enc, &pcm, &apef, &pcm_bytes, &e)) {
         curr->apef = apef;
+        curr->apef_bytes = pcm_bytes;
         goto join;
     }
     if (e) {
@@ -1196,83 +1218,65 @@ join:
 
 static uint8_t* mac_encoder_convert_assemble(mac_encoder_convert_ctx_t* ctx, uint32_t* bytes, mac_error_t** err)
 {
-    
+
     uint8_t* rev = NULL;
     c_byte_array_t* arr = c_byte_array_new();
-    mac_encoder_convert_job_t* job = ctx->jobs;
-    if (job->err) {
-        mac_set_error(err, job->err);
+    mac_encoder_convert_job_t* job;
+
+    /* APEF global header is "transparent" — emitted exactly once here, then
+     * every job's frame bytes are appended in order. Matches encode.random.c
+     * process_driver which calls process_frames() repeatedly on one encoder:
+     * first call emits header, subsequent calls emit frames only. */
+    mac_encoder_t enc = {
+        .state = E_ENCODER_STATE_PROCESS
+    };
+    memcpy(&enc, ctx, offsetof(mac_encoder_t, state));
+    uint8_t header[20];
+    uint32_t header_bytes = 0;
+    if (MAC_UNLIKELY(!mac_encoder_process_emit_global_header(&enc, header, &header_bytes, err))) {
         goto out;
     }
-    if (!(job->apef && job->range >= 20u && memcmp(job->apef, "APEF", 4))) {
-        mac_set_error(err, MAC_ERROR_OPERATION_FAILED);
-        goto out;
-    }
-    if (!c_byte_array_append(arr, job->apef, job->range)) {
+    if (MAC_UNLIKELY(!c_byte_array_append(arr, header, header_bytes))) {
         mac_set_error(err, MAC_ERROR_INSUFFICIENT_MEMORY);
         goto out;
     }
 
-    for (uint32_t i = 1; i < ctx->njob; i++) {
+    for (uint32_t i = 0; i < ctx->njob; i++) {
         job = ctx->jobs + i;
         if (job->err) {
             mac_set_error(err, job->err);
             goto out;
         }
-        if (!(job->apef && job->range >= 20u && memcmp(job->apef, "APEF", 4))) {
+        if (MAC_UNLIKELY(!job->apef || !job->apef_bytes)) {
             mac_set_error(err, MAC_ERROR_OPERATION_FAILED);
             goto out;
         }
-        if (!c_byte_array_append(arr, job->apef + 20u, job->range - 20u)) {
+        if (MAC_UNLIKELY(!c_byte_array_append(arr, job->apef, job->apef_bytes))) {
             mac_set_error(err, MAC_ERROR_INSUFFICIENT_MEMORY);
             goto out;
         }
     }
-    mac_encoder_t enc = {
-        .state = E_ENCODER_STATE_PROCESS
-    };
-    memcpy(&enc, ctx, offsetof(mac_encoder_t, state));
+
     *bytes = arr->len;
-    if (!mac_encoder_process_finish(&enc, arr->data, bytes, &rev, err)) {
+    if (MAC_UNLIKELY(!mac_encoder_process_finish(&enc, arr->data, bytes, &rev, err))) {
         mac_warning("failed to finish");
     }
 out:
     c_byte_array_unref(arr);
     return rev;
-    // mac_return_error_if_fail(all, err, MAC_ERROR_INSUFFICIENT_MEMORY);
-    // if (!c_byte_array_append(all, head->apef->data, 20u)) {
-    //     c_byte_array_unref(all);
-    //     mac_set_error_and_return(err, MAC_ERROR_INSUFFICIENT_MEMORY, NULL);
-    // }
-    // for (job = head; job; job = job->next) {
-    //     if (job->apef->len > 20u && !c_byte_array_append(all, job->apef->data + 20u, job->apef->len - 20u)) {
-    //         c_byte_array_unref(all);
-    //         mac_set_error_and_return(err, MAC_ERROR_INSUFFICIENT_MEMORY, NULL);
-    //     }
-    // }
-    // fin = head->enc;
-    // mac_return_error_if_fail(fin, err, MAC_ERROR_OPERATION_FAILED);
-    // n = all->len;
-    // if (!mac_encoder_process_finish(fin, all->data, &n, &ape, err)) {
-    //     c_byte_array_unref(all);
-    //     return NULL;
-    // }
-    // c_byte_array_unref(all);
-    // *bytes = n;
-    // return ape;
 }
 
 static void mac_encoder_convert_cleanup(mac_encoder_convert_ctx_t* ctx)
 {
-    uint32_t i;
     if (MAC_UNLIKELY(!ctx)) return;
     if (ctx->jobs) {
         for (uint32_t i = 0; i < ctx->njob; i++) {
             if (ctx->jobs[i].apef)
                 mac_free(ctx->jobs[i].apef);
         }
+        mac_free(ctx->jobs);
+        ctx->jobs = NULL;
     }
-    
     mac_free((void*)ctx->pcm);
     mac_vfs_source_destroy(&ctx->core);
 }
@@ -1330,11 +1334,7 @@ static bool mac_encoder_init_from_wave(mac_encoder_t* enc, const mac_pcm_wave_in
 
 static bool mac_encoder_pcm_ready(const mac_wavefmt_t* fmt)
 {
-    return fmt
-        && MAC_WAVE_TYPE_PCM == fmt->format
-        && fmt->channels
-        && fmt->samples_per_sec
-        && fmt->bits_per_sample;
+    return fmt && MAC_WAVE_TYPE_PCM == fmt->format && fmt->channels && fmt->samples_per_sec && fmt->bits_per_sample;
 }
 
 static bool mac_encoder_init_core(mac_encoder_t* enc, const mac_encoder_config_t* cfg, mac_error_t** err) {
@@ -1464,6 +1464,11 @@ mac_encoder_t* MAC_API mac_encoder_new()
     return mac_encoder_new_full(NULL, NULL, NULL, NULL);
 }
 
+//
+//  高级接口：将输入的 wav(adpcm) 转换为 ape
+//  `pin`       输入文件路径
+//  `level`     压缩等级
+//  `bytes`     当成功时返回输出大小
 uint8_t* MAC_API mac_encoder_convert(const char* pin, mac_encode_levels_e level, mac_cancellable_t* cancellable, uint32_t* bytes, mac_error_t** err) 
 {
     if (MAC_UNLIKELY(!(pin && bytes))) {
@@ -1477,11 +1482,11 @@ uint8_t* MAC_API mac_encoder_convert(const char* pin, mac_encode_levels_e level,
         .njob = 1,
         .cancel = cancellable
     };
-    mac_pcm_wave_info_t info = {0};
     if (MAC_UNLIKELY(!mac_vfs_source_init(&ctx.core, pin))) {
         mac_set_error_and_return(err, MAC_ERROR_INVALID_INPUT_FILE, NULL);
     }
-
+    
+    mac_pcm_wave_info_t info = {0};
     bool adpcm = false;
     if (!mac_encoder_convert_read_header(&ctx.core, &info, &adpcm, err)) {
         mac_vfs_source_destroy(&ctx.core);
@@ -1503,30 +1508,43 @@ uint8_t* MAC_API mac_encoder_convert(const char* pin, mac_encode_levels_e level,
         mac_set_error_and_return(err, MAC_ERROR_INVALID_OPERATION, NULL);
     }
     
+    uint64_t align = ctx.cfg.pcm_format.block_align;
+    uint64_t total = info.total_pcm_frames * align;
+    if (MAC_UNLIKELY(total > UINT32_MAX)) {
+        mac_encoder_convert_cleanup(&ctx);
+        mac_set_error_and_return(err, MAC_ERROR_TOO_MUCH_DATA, NULL);
+    }
+
     if (adpcm) {
         if (!mac_encoder_convert_decode_adpcm(&ctx, &info, err)) {
-            mac_vfs_source_destroy(&ctx.core);
+            mac_encoder_convert_cleanup(&ctx);
             return NULL;
         }
     }
     else {
-        int64_t alloc = ctx.core.core.query(&ctx.core);
-        if (MAC_UNLIKELY(0 > alloc)) {
-            if (MAC_LIKELY(0 <= ctx.core.core.seek(0, MAC_FILE_SEEK_END, &ctx.core))) {
-                alloc = ctx.core.core.seek(0, MAC_FILE_SEEK_SET, &ctx.core);
-            }
+        if (0 > ctx.core.core.seek(info.data_offset, MAC_FILE_SEEK_SET, &ctx.core)) {
+            mac_encoder_convert_cleanup(&ctx);
+            mac_set_error_and_return(err, MAC_ERROR_OPERATION_FAILED, NULL);
         }
-        if (alloc < info.data_offset) {
-            mac_vfs_source_destroy(&ctx.core);
+        ctx.pcm = mac_malloc(total);
+        if (MAC_UNLIKELY(!ctx.pcm)) {
+            mac_encoder_convert_cleanup(&ctx);
+            mac_set_error_and_return(err, MAC_ERROR_INSUFFICIENT_MEMORY, NULL);
+        }
+        int64_t got = ctx.core.core.read(ctx.pcm, total, &ctx.core);
+        if (got <= 0) {
+            mac_encoder_convert_cleanup(&ctx);
             mac_set_error_and_return(err, MAC_ERROR_INVALID_INPUT_FILE, NULL);
         }
-        ctx.core.core.seek(info.data_offset, MAC_FILE_SEEK_SET, &ctx.core);
-        ctx.pcm = mac_malloc(alloc);
-        alloc = ctx.core.core.read(ctx.pcm, alloc, &ctx.core);
+        if ((uint64_t)got < total) {
+            info.total_pcm_frames = (uint64_t)got / align;
+            if (!info.total_pcm_frames) {
+                mac_encoder_convert_cleanup(&ctx);
+                mac_set_error_and_return(err, MAC_ERROR_NO_DATA, NULL);
+            }
+        }
     }
 
-    // uint32_t secs = info.total_pcm_frames / info.fmt.samples_per_sec;
-    // uint32_t njob = 1;
     ctx.ncpu = misc_get_cpu_count();
     ctx.jobs = mac_malloc0(sizeof(mac_encoder_convert_job_t) * ctx.ncpu);
     if (MAC_UNLIKELY(!ctx.jobs)) {
@@ -1536,13 +1554,17 @@ uint8_t* MAC_API mac_encoder_convert(const char* pin, mac_encode_levels_e level,
 
     ctx.offset = info.data_offset;
     ctx.total = info.total_pcm_frames;
-    ctx.range = ((uint64_t)ctx.cfg.pcm_format.samples_per_sec * 11u / ctx.cfg.samples_per_block) * ctx.cfg.samples_per_block;
-    ctx.jobs->range = (ctx.total + ctx.ncpu - 1u) / ctx.ncpu;
-    ctx.jobs->range = ((ctx.jobs->range + ctx.cfg.samples_per_block - 1u) / ctx.cfg.samples_per_block) * ctx.cfg.samples_per_block;
-    if (ctx.jobs->range > ctx.range)
-        ctx.range = ctx.jobs->range;
-    if (ctx.range > info.total_pcm_frames)
-        ctx.range = info.total_pcm_frames;
+    ctx.cfg.total_pcm_frames = info.total_pcm_frames;
+    uint32_t spb = ctx.cfg.samples_per_block;
+    ctx.range = ((uint64_t)ctx.cfg.pcm_format.samples_per_sec * 11u / spb) * spb;
+    if (!ctx.range)
+        ctx.range = spb;
+    uint64_t even = (ctx.total + ctx.ncpu - 1u) / ctx.ncpu;
+    even = ((even + spb - 1u) / spb) * spb;
+    if (even > ctx.range)
+        ctx.range = even;
+    if (ctx.range > ctx.total)
+        ctx.range = ctx.total;
     ctx.jobs->range = ctx.range;
     ctx.jobs->ctx = &ctx;
     if (pthread_create(&ctx.jobs->th, NULL, mac_encoder_convert_job, ctx.jobs)) {

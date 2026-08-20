@@ -1,3 +1,4 @@
+#include <fileapi.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,9 +31,12 @@ static int64_t mac_vfs_source_read(uint8_t* buff, uint64_t bytes, void* usd) {
     return (int64_t)got;
 }
 
+//  返回移动之前的位置
 static int64_t mac_vfs_source_seek(uint64_t offset, mac_file_seek_e whence, void* usd) {
     mac_vfs_source_t* src = usd;
-    LARGE_INTEGER move, out;
+    LARGE_INTEGER prev, move = {0};
+    SetFilePointerEx((HANDLE)src->hwnd, move, &prev, FILE_CURRENT);
+    
     DWORD method = FILE_BEGIN;
     if (!src || src->hwnd == INVALID_HANDLE_VALUE)
         return -1;
@@ -41,9 +45,9 @@ static int64_t mac_vfs_source_seek(uint64_t offset, mac_file_seek_e whence, void
     else if (MAC_FILE_SEEK_END == whence)
         method = FILE_END;
     move.QuadPart = (LONGLONG)offset;
-    if (!SetFilePointerEx((HANDLE)src->hwnd, move, &out, method))
+    if (!SetFilePointerEx((HANDLE)src->hwnd, move, NULL, method))
         return -1;
-    return out.QuadPart;
+    return prev.QuadPart;
 }
 
 static int64_t mac_vfs_source_query(void* usd) {

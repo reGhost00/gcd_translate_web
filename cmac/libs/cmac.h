@@ -339,20 +339,11 @@ typedef int64_t (MAC_API* pfn_mac_vfs_read)(uint8_t* buff, uint64_t bytes, void*
 /** Write up to `bytes` bytes from `buff`. */
 typedef int64_t (MAC_API* pfn_mac_vfs_write)(const uint8_t* buff, uint64_t bytes, void* usd);
 
-/** Move the read/write position. */
+/** Move the read/write position. return prev position */
 typedef int64_t (MAC_API* pfn_mac_vfs_seek)(uint64_t offset, mac_file_seek_e whence, void* usd);
 
 /** Total byte size of the underlying object. */
 typedef int64_t (MAC_API* pfn_mac_vfs_query_size)(void* usd);
-
-// /** Virtual filesystem vtable. */
-// typedef struct _mac_vfs {
-//     pfn_mac_vfs_read        read;
-//     pfn_mac_vfs_write       write;
-//     pfn_mac_vfs_seek        seek;
-//     pfn_mac_vfs_query_size  query;
-//     /* void* usd; */ /* user pointer is threaded separately */
-// } mac_vfs_t;
 
 #pragma endregion // source_vfs
 #pragma endregion // source
@@ -683,19 +674,15 @@ mac_decoder_t* MAC_API mac_decoder_new_with_source(const mac_data_source_t* src,
 mac_decoder_t* MAC_API mac_decoder_new();
 
 /**
- * Whole-file decode driver (sync). Reads the APE file at `pin`,
- * decodes every container frame in parallel (segment-split along
- * the seek table; each segment owns its own `pred_t` / range coder
- * / NN state), assembles the PCM in arrival order, and writes it as
- * an interleaved s16le WAV at `pout`.
+ * Decode an APE file to a complete PCM16 WAV blob.
  *
- * On any failure or cancellation `pout` is left untouched (atomic
- * temp + rename over the destination). `cancellable` polled between
- * segments yields worst-case ~1 segment of latency before abort.
+ * PCM layout is read from the container. Work is split across at most
+ * one thread per CPU core, each covering at least ~10 s of audio
+ * (aligned to APE frames via the seek table). `cancellable` is polled
+ * between segments; pass NULL to ignore.
  *
- * \param pin          path to the source `.ape`.
- * \param cancellable  optional cancellation flag.
- * \param[out] err     error descriptor on failure.
+ * On success the caller owns `*bytes` of returned memory and must release
+ * it with `mac_misc_free`. On failure returns NULL.
  */
 uint8_t* MAC_API mac_decoder_convert(const char* pin, mac_cancellable_t* cancellable, uint32_t* bytes, mac_error_t** err);
 
